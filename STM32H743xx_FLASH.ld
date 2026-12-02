@@ -79,6 +79,8 @@ SECTIONS
   /* 首扇区嵌入独立Boot；App向量从第二扇区开始。 */
   .boot_image : { KEEP(*(.boot_image)) } >BOOT
   ASSERT(SIZEOF(.boot_image) >= 664, "缺少完整Boot")
+  /* 首刷清单含原厂 App 的验签数据，位于 Boot 最后 128 字节，网络安装不会覆盖。 */
+  .ota_factory ORIGIN(BOOT) + LENGTH(BOOT) - 128 : { BYTE(0xFF) . += 127; } >BOOT
   .isr_vector :
   {
     . = ALIGN(4);

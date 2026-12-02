@@ -100,6 +100,9 @@ int qspi_wait_busy(uint32_t timeout_ms);
  *       超时后不能假定擦除未发生或设备已空闲，等待约束见qspi_wait_busy。
  */
 int qspi_erase_sector(uint32_t addr);
+/* 调用者持有 W25 事务锁。仅允许固件扩展区，一个 4 KiB 扇区擦除或跨页顺序写入。 */
+int qspi_ota_erase(uint32_t address);
+int qspi_ota_write(uint32_t address, const uint8_t *data, uint32_t length);
 
 /**
  * @brief 擦除一个32KiB单元并回读整个单元确认全为0xFF。

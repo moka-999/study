@@ -22,6 +22,9 @@
 #include "lwip/netif.h"
 #include "b1_tcp_progress.h"
 #include "pc_command.h"
+#ifdef B1_MAINTENANCE
+#include "b1_maintenance.h"
+#endif
 #include "pc_dispatch.h"
 #include "pc_trace.h"
 #include "pc_state_machine.h"
@@ -154,6 +157,9 @@ static int handoff_open_listener(void)
     }
     TCP_DIAG(2, 0xBEEF0003);
 
+#ifdef B1_MAINTENANCE
+    b1_maintenance_business_ready();
+#endif
     return listenfd;
 }
 

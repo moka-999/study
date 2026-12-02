@@ -57,6 +57,17 @@ Boot_Reset_Handler:
     str r1, [r0]
     dsb
     isb
+    /* 先复制同 Bank 擦写例程到 AXI SRAM。 */
+    ldr r0, =_siramfn
+    ldr r1, =_sramfn
+    ldr r2, =_eramfn
+5:  cmp r1, r2
+    bhs 6f
+    ldr r3, [r0], #4
+    str r3, [r1], #4
+    b 5b
+6:  dsb
+    isb
     ldr r0, =_sidata
     ldr r1, =_sdata
     ldr r2, =_edata
@@ -81,5 +92,22 @@ Boot_Reset_Handler:
     b Fault_Handler
 .thumb_func
 Fault_Handler:
-    /* 异常停在Boot，B1系统电源保持早期关断；不继续跳转。 */
-    b Fault_Handler
+    tst lr, #4
+    ite eq
+    mrseq r0, msp
+    mrsne r0, psp
+    /* 异常压栈若含浮点扩展，核心寄存器帧位于其后18个字。 */
+    tst lr, #16
+    it eq
+    addeq r0, r0, #72
+    b boot_fault
+
+.thumb_func
+.global boot_guarded_load
+.global boot_load_instruction
+.global boot_load_resume
+boot_guarded_load:
+boot_load_instruction:
+    ldr r0, [r0]
+boot_load_resume:
+    bx lr

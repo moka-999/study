@@ -1,6 +1,6 @@
 # B1 MCU 固件
 
-STM32H743IIT6/LQFP176 独立工程。工具链保持 STM32Cube CMake + Ninja + GNU Arm，25MHz HSE、400MHz内核，精简Boot使用首128KiB，单App位于0x08020000、容量1920KiB。两者合并一次烧录，无OTA或回滚；保留耦合复位安全关电。
+STM32H743IIT6/LQFP176 独立工程，使用 STM32Cube CMake、Ninja 和 GNU Arm。25 MHz HSE、400 MHz 内核。Boot 使用内部 Flash 首 128 KiB，单 App 位于 0x08020000，容量 1920 KiB。SWD 首刷使用合并镜像，网络更新和回滚使用 W25。每次 MCU 复位先关闭 RK/DDR。[网络升级与手动复位](docs/mcu_network_update.md)
 
 ## 仓库分支与本地目录
 
@@ -77,13 +77,13 @@ USART1、USART2当前均为115200/8N1、无流控（RK调试端实际波特率�
 .\tools\dev.ps1 flash -ConfirmIdle YES
 ```
 
-可选`-Configuration Release`、`-Version 0.1.40`、`-Serial <探针序列号>`；版本不自动递增。B1使用真实驱动，无V2模拟/MATS假FAIL。默认SWD Normal、软件复位、950kHz；不修改Option Bytes、不全片擦除，失败保留备份。原OTA板的旧B会被精简Boot替换，旧槽尾部不执行，不再具有升级/回滚能力。
+可选 `-Configuration Release`、`-Version 0.1.40`、`-Serial <探针序列号>`。版本显式指定。B1 使用真实驱动。SWD 默认 Normal、软件复位、950 kHz，保留 Option Bytes，失败时保留备份。使用新版合并镜像首刷后，Debug 工具可在 8890 下发同一签名密钥生成的 `b1-app.ota`。
 
 第21页原理图J5：1=GND、2=PA14/SWCLK、3=PA13/SWDIO、4=3V3_MCU参考。板卡自行供电，接口无NRST，不能误接RK复位。每次MCU复位都会关闭RK/DDR，下载后保持OFF。
 
 工厂可用STM32CubeProgrammer打开本次构建的`b1.bin`，地址填`0x08000000`并校验下载；也可使用同份ELF的内置地址。优先BIN以明确覆盖全部镜像字节。GUI需另行备份，不能假设自带脚本的自动备份。
 
-固件版本和升级状态不读写。已装W25时Boot初始化/迁移FRU、App只读；当前B1未焊W25，`Core/Inc/board_storage_config.h`中`BOARD_W25_PRESENT=0`跳过器件，0102暂用JMCT-4000/D00/RK3588_test宏定义。补焊后改1并重新烧录完整镜像；testerVersion仍为硬件版本，已有版本区和RK预留空间不动。
+当前 B1 已装 W25（`BOARD_W25_PRESENT=1`），Boot 维护 FRU，App 的 0102 读取 FRU。调试启动 IP、电压校准及网络升级各用独立区域。`testerVersion` 表示硬件版本。无 W25 的旧首板可显式构建为 0，使用板级信息和 SWD 下载。
 
 本工程工具独立，不需要同级test/bootloader才能下载。详细操作见[直接烧录说明](../test/doc/direct_flash.md)。本轮未连接板卡，B1真实下载及器件时序仍待验收。
 

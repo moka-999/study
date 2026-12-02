@@ -1,4 +1,8 @@
 #include "pc_dispatch.h"
+#ifdef B1_MAINTENANCE
+#include "b1_maintenance.h"
+#include "handoff_rk.h"
+#endif
 #include "handoff_mcu.h"
 
 #include "pc_command.h"
@@ -853,6 +857,19 @@ pc_dispatch_result_t pc_dispatch_handle(
         return reject_request(request, mcu_tx_sequence, "siteDisabled", response);
     }
 
+#ifdef B1_MAINTENANCE
+    if (b1_maintenance_active()) {
+        switch (request->command_id) {
+        case PC_COMMAND_ROUND_BEGIN: case PC_COMMAND_ROUND_END: case PC_COMMAND_START_TEST:
+        case PC_COMMAND_STOP_TEST: case PC_COMMAND_PARA_START: case PC_COMMAND_SLT_START:
+        case PC_COMMAND_SHMOO_START: case PC_COMMAND_SITE_ENABLE: case PC_COMMAND_POWER_ON:
+        case PC_COMMAND_POWER_OFF: case PC_COMMAND_RESET_RK: case PC_COMMAND_SET_BOOT_MODE:
+        case PC_COMMAND_SET_DDR_CONFIG:
+            return reject_request(request, mcu_tx_sequence, "busy", response);
+        }
+    }
+#endif
+
     /* 算法在途或超时后执行状态未知时，禁止会改变运行环境的业务。
      * 查询/心跳仍可用，不影响正在执行的算法。
      */
@@ -915,6 +932,9 @@ pc_dispatch_result_t pc_dispatch_handle(
 const char *pc_dispatch_debug_set(const char *name, int64_t value)
 {
     if (!name) return "invalidArgument";
+#ifdef B1_MAINTENANCE
+    if (b1_maintenance_active()) return "busy";
+#endif
     if (!pc_site_enabled()) return "siteDisabled";
     if (strcmp(name, "Freq") == 0 || strcmp(name, "freq") == 0) {
         if (value < -1) return "invalidArgument";
@@ -947,6 +967,12 @@ static void poll_console_power(void)
     }
     log_console_power_request_t request = log_console_take_power_request();
     if (request == LOG_CONSOLE_POWER_NONE) return;
+#ifdef B1_MAINTENANCE
+    if (b1_maintenance_active()) {
+        log_console_complete_power_request("busy");
+        return;
+    }
+#endif
     if (!pc_site_enabled()) {
         log_console_complete_power_request("siteDisabled");
         return;
@@ -1006,9 +1032,23 @@ static void handle_console_debug(char *command, char *reply, size_t capacity)
 void pc_dispatch_poll(void)
 {
 #if defined(B1_RK_UART)
+#ifdef B1_MAINTENANCE
+    /* 业务门禁在唯一 TCP 上下文交接；网络维护任务只持有获准的会话。 */
+    if (b1_maintenance_admission_requested()) {
+        int idle = !pc_site_maintenance_busy() && !pc_test_maintenance_busy() && !s_power_command &&
+                   !pc_dispatch_result_pending() && s_console_power == LOG_CONSOLE_POWER_NONE &&
+                   !pc_power_service_busy() && !handoff_mcu_busy() && rk_task_handoff_idle() &&
+                   !rk_task_set_pending() && pc_power_state() == PWR_CTRL_STATE_OFF;
+        b1_maintenance_decide(idle);
+    }
+#endif
     /* 先处理人工中止，避免本次轮询继续执行已经到期的上电步骤。 */
     if (log_console_take_force_off()) {
+#ifdef B1_MAINTENANCE
+        const char *error = b1_maintenance_active() ? "busy" : pc_test_service_stop_console();
+#else
         const char *error = pc_test_service_stop_console();
+#endif
         if (error) log_console_complete_force_off(error);
         else cancel_power_reply();
     }
@@ -1023,7 +1063,11 @@ void pc_dispatch_poll(void)
     poll_console_power();
     char name[LOG_CONSOLE_FUNC_NAME_SIZE];
     if (log_console_take_func(name)) {
-        const char *error = s_power_command || s_console_power != LOG_CONSOLE_POWER_NONE
+        const char *error =
+#ifdef B1_MAINTENANCE
+                            b1_maintenance_active() ||
+#endif
+                            s_power_command || s_console_power != LOG_CONSOLE_POWER_NONE
                                 ? "busy" : pc_test_service_start_console_func(name);
         if (error) {
             char reply[128];

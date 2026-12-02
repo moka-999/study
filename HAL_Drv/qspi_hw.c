@@ -316,6 +316,34 @@ int qspi_write_page(uint32_t addr, const uint8_t *data, uint16_t len)
     return APP_FLASH_WRITABLE ? write_page(addr, data, len) : IF_ERR;
 }
 
+/* App 网络维护只能写 MCU 固件扩展区。元数据、RK 槽以及 FRU 不在可写范围。 */
+static int in_ota_range(uint32_t address, uint32_t length)
+{
+    const uint32_t start = FLASH_LAYOUT_RESERVED_FIRMWARE_BASE;
+    const uint32_t end = start + FLASH_LAYOUT_RESERVED_FIRMWARE_SIZE;
+    return BOARD_W25_PRESENT && address >= start && address < end && length && length <= end - address;
+}
+
+int qspi_ota_erase(uint32_t address)
+{
+    if (!in_ota_range(address, W25Q_SECTOR_SIZE) || address % W25Q_SECTOR_SIZE) return IF_ERR;
+    return erase_sector(address);
+}
+
+int qspi_ota_write(uint32_t address, const uint8_t *data, uint32_t length)
+{
+    if (!data || !in_ota_range(address, length)) return IF_ERR;
+    while (length) {
+        uint32_t n = W25Q_PAGE_SIZE - address % W25Q_PAGE_SIZE;
+        if (n > length) n = length;
+        if (write_page(address, data, (uint16_t)n) != IF_OK) return IF_ERR;
+        address += n;
+        data += n;
+        length -= n;
+    }
+    return IF_OK;
+}
+
 int qspi_replace_app_config_record(uint32_t addr, const uint8_t *data, uint32_t len)
 {
     if (!BOARD_W25_PRESENT || !data || len == 0U || len > W25Q_PAGE_SIZE ||

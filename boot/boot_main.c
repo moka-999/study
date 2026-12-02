@@ -4,7 +4,7 @@
 #include "board_storage_config.h"
 #include "stm32h743xx.h"
 
-/* [0]标识，[1]阶段：1进入/2 FRU有效/3跳转/0xE1器件/0xE2记录/0xE3向量错误；
+/* [0]标识，[1]阶段：1进入/2 FRU有效/3跳转/0xE1器件/0xE2记录/0xE3向量/0xE4升级恢复/0xE5异常；
  * [2]是否装W25，[3]JEDEC ID。仅供Boot现场诊断，不持久化，不传给PC。 */
 volatile uint32_t boot_diag[4];
 
@@ -35,6 +35,7 @@ void boot_main(void)
 #endif
     if (boot_fru_prepare(&boot_flash, mac) != 0) stop(0xE2U);
     boot_diag[1] = 2U;
+    if (boot_ota_prepare() != 0) stop(0xE4U);
 #endif
     const volatile uint32_t *vectors = (const volatile uint32_t *)BOOT_APP_BASE;
     uint32_t stack = vectors[0], entry = vectors[1];

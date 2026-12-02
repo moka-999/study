@@ -8,6 +8,8 @@ typedef enum {
 } board_phy_model_t;
 
 void board_mac_from_uid(const uint32_t uid[3], uint8_t mac[6]);
+/* 维护工具跨复位认板：三个 UID 寄存器按 0、1、2 顺序转为 24 位大写十六进制。 */
+void board_uid_text(char text[25]);
 const uint8_t *board_mac_address(void);
 board_phy_model_t board_phy_model(void);
 

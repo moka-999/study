@@ -1,5 +1,8 @@
 #include "net_mux.h"
 #include "ip_guard.h"
+#ifdef B1_MAINTENANCE
+#include "board_network_config.h"
+#endif
 #include <string.h>
 
 #define MAC_SIZE 6U
@@ -60,6 +63,15 @@ static int ethernet_destination(const uint8_t *p, const uint8_t *physical,
         (p[0] == 1U && p[1] == 0U && p[2] == 0x5EU && p[3] < 0x80U);
 }
 
+/* 同 IP 交接给 RK 时，这些端口始终属于 B1。 */
+static int local_tcp(uint16_t port, uint16_t pc_port, uint16_t debug_port)
+{
+#ifdef B1_MAINTENANCE
+    if (port == B1_MAINT_TCP_PORT) return 1;
+#endif
+    return port == pc_port || port == debug_port;
+}
+
 /* 引用报文可能仅含原IP头和8字节，不用原totalLength访问未收到的数据。 */
 static net_mux_rx_t icmp_owner(const uint8_t *icmp, unsigned length,
                                const uint8_t ip[4], uint16_t pc_port, uint16_t debug_port)
@@ -78,7 +90,7 @@ static net_mux_rx_t icmp_owner(const uint8_t *icmp, unsigned length,
         (read_be16(original + IPV4_FRAGMENT_OFFSET) & IPV4_OFFSET_MASK) ||
         !same(original + IPV4_SOURCE_OFFSET, ip, 4U)) return NET_MUX_DROP;
     if (original[IPV4_PROTOCOL_OFFSET] == IP_TCP)
-        return (read_be16(original + header) == pc_port || read_be16(original + header) == debug_port) ? NET_MUX_LOCAL : NET_MUX_RK;
+        return local_tcp(read_be16(original + header), pc_port, debug_port) ? NET_MUX_LOCAL : NET_MUX_RK;
     return original[IPV4_PROTOCOL_OFFSET] == IP_UDP ? NET_MUX_RK : NET_MUX_LOCAL;
 }
 
@@ -132,7 +144,7 @@ net_mux_rx_t net_mux_rx(uint8_t *frame, uint16_t length,
         if (!addressed || payload < TCP_MIN_HEADER ||
             (unsigned)(transport[TCP_DATA_OFFSET] >> 4) * 4U < TCP_MIN_HEADER ||
             (unsigned)(transport[TCP_DATA_OFFSET] >> 4) * 4U > payload) return NET_MUX_DROP;
-        route = (read_be16(transport + 2U) == pc_port || read_be16(transport + 2U) == debug_port) ? NET_MUX_LOCAL : NET_MUX_RK;
+        route = local_tcp(read_be16(transport + 2U), pc_port, debug_port) ? NET_MUX_LOCAL : NET_MUX_RK;
     } else if (packet[IPV4_PROTOCOL_OFFSET] == IP_UDP) {
         if (!sn_ip_guard_rx(frame, length, virtual_mac, ip)) return NET_MUX_DROP;
         route = NET_MUX_RK;
@@ -163,7 +175,7 @@ net_mux_tx_t net_mux_tx(uint8_t *frame, uint16_t length,
             if (payload < TCP_MIN_HEADER ||
                 (unsigned)(transport[TCP_DATA_OFFSET] >> 4) * 4U < TCP_MIN_HEADER ||
                 (unsigned)(transport[TCP_DATA_OFFSET] >> 4) * 4U > payload ||
-                (read_be16(transport) == pc_port || read_be16(transport) == debug_port)) return NET_MUX_INVALID;
+                local_tcp(read_be16(transport), pc_port, debug_port)) return NET_MUX_INVALID;
         } else if (packet[IPV4_PROTOCOL_OFFSET] == IP_UDP) {
             if (payload < UDP_HEADER_SIZE || read_be16(transport + 4U) != payload)
                 return NET_MUX_INVALID;

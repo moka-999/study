@@ -617,7 +617,7 @@ def main() -> int:
                           source + uart_hw + uart_router + formal_tasks),
             "B1保持D-Cache关闭，新增UART/任务不能加入cache维护调用")
 
-    # 精简Boot与单App不依赖升级模块；TCP生命周期与Flash事务保护仍须保留。
+    # 内部固定单 App；安装协议及结果只在维护任务中分发。
     system = (ROOT / "Core/Src/system_stm32h7xx.c").read_text(encoding="utf-8")
     require("ORIGIN = 0x08000000, LENGTH = 128K" in linker and
             "ORIGIN = 0x08020000, LENGTH = 1920K" in linker and
@@ -625,11 +625,12 @@ def main() -> int:
             "0x000000U" in system and "#define USER_VECT_TAB_ADDRESS" in system and
             "ASSERT(LOADADDR(.tdata) + SIZEOF(.tdata) <= ORIGIN(FLASH) + LENGTH(FLASH)" in linker,
             "合并镜像必须包含128KiB Boot和1920KiB App，VTOR使用实际App向量")
-    require(not (ROOT / "App/ota").exists() and
-            not (ROOT / "App/protocol/pc/pc_ota.c").exists() and
-            "ENABLE_OTA_BOOT" not in cmake and "boot/minimal_boot.cmake" in cmake and
-            "OTA_APP_BASE" not in linker and "otaNotReady" not in pc_dispatch,
-            "活动工程不应残留MCU升级入口、双槽布局或OTA健康门禁")
+    maintenance = (ROOT / "App/tasks/pc/b1_maintenance.c").read_text(encoding="utf-8")
+    require("PC_COMMAND_FIRMWARE_UPGRADE_COMPLETE" in maintenance and
+            "b1_ota_confirm(" in maintenance and "htons(B1_MAINT_TCP_PORT)" in maintenance and
+            "b1_ota_confirm(" not in pc_dispatch and "otaNotReady" not in pc_dispatch and
+            "boot/minimal_boot.cmake" in cmake and "tools/ota_package.py" in cmake,
+            "8890提供维护结果，8888业务应独立于试运行确认")
     require("pc_dispatch_poll();" in tcp_task and "pc_dispatch_disconnected();" in tcp_task and
             "select(listenfd + 1" in tcp_task and "SO_SNDTIMEO" in tcp_task and
             "flash_transaction_prepare()" in rtos_source and
@@ -637,7 +638,7 @@ def main() -> int:
             "TCP有界等待/断线生命周期与Flash事务保护不得随升级功能删除")
     require("App/tasks/common/task_watchdog.c" in cmake,
             "保留任务存活监督源码，供板级看门狗开关启用")
-    print("Boot＋App布局、早期关电、无OTA依赖及只读FRU检查通过")
+    print("Boot＋单App布局、早期关电、独立8890维护及只读FRU检查通过")
 
     manifest_path = args.build_dir / "b1.manifest.json"
     image_path = args.build_dir / "b1.bin"

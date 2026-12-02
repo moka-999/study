@@ -118,6 +118,10 @@
 #define MEM_SIZE        (30*1024)  /* LwIP heap 30KB */
 #define TCP_SND_BUF         (12*1024)
 #define MEMP_NUM_TCP_SEG    36
+/* 8890 的监听、接手及重连各留出余量，保持 8888 和两个 8889 的原有容量。 */
+#define MEMP_NUM_NETCONN     6
+#define MEMP_NUM_TCP_PCB     7
+#define TCP_LISTEN_BACKLOG   1
 #define LWIP_DISABLE_TCP_SANITY_CHECKS  1
 #define PBUF_POOL_SIZE          32          /* 默认16不够, ETH TX+RX 共用 */
 #define LWIP_SO_RCVTIMEO 1         /* 启用 recv 超时 */

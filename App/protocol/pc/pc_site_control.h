@@ -5,6 +5,8 @@
 
 /* 以下接口均由同一个TCP任务调用；站点配置在RAM中跨连接保留。 */
 int pc_site_enabled(void);
+/* 站点关闭或开启且收尾完成均可维护；转换中及待交付终态需等原业务完成。 */
+int pc_site_maintenance_busy(void);
 
 /* 提交完整且已解析的010C。返回静态错误名或NULL；deferred=1时待下电后还有终态应答。 */
 const char *pc_site_configure(const pc_site_config_t *config, int *deferred);

@@ -1,6 +1,13 @@
 #include "board_identity.h"
 
 #include "main.h"
+#include <stdio.h>
+
+void board_uid_text(char text[25])
+{
+    (void)snprintf(text, 25U, "%08lX%08lX%08lX", (unsigned long)HAL_GetUIDw0(),
+                   (unsigned long)HAL_GetUIDw1(), (unsigned long)HAL_GetUIDw2());
+}
 
 void board_mac_from_uid(const uint32_t uid[3], uint8_t mac[6])
 {

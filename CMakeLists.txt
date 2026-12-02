@@ -74,6 +74,24 @@ file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/b1_test_ip.txt" CONTENT "${b1_test_ip
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
+# 开发机首次构建生成用户专属密钥。发布机显式指定已有密钥，私钥不进入工程或升级包。
+set(B1_OTA_KEY "$ENV{B1_OTA_SIGNING_KEY}" CACHE FILEPATH "Existing B1 release P-256 private key")
+set(ota_key "${B1_OTA_KEY}")
+set(ota_key_init)
+if(NOT ota_key)
+    if(CMAKE_HOST_WIN32)
+        set(ota_key "$ENV{LOCALAPPDATA}/JMCT/B1/signing-key.pem")
+    else()
+        set(ota_key "$ENV{HOME}/.config/jmct/b1/signing-key.pem")
+    endif()
+    set(ota_key_init --init-local-key)
+endif()
+set(ota_public "${CMAKE_BINARY_DIR}/ota-key/b1_ota_public_key.h")
+execute_process(COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/ota_package.py"
+    public --key "${ota_key}" --public-header "${ota_public}" ${ota_key_init}
+    COMMAND_ERROR_IS_FATAL ANY)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ota_key}" tools/ota_package.py)
+
 # B1版本身份由构建系统统一生成，保持与V2验收格式完全一致。
 set(FIRMWARE_VERSION_MAJOR 0 CACHE STRING "Firmware semantic version major")
 set(FIRMWARE_VERSION_MINOR 1 CACHE STRING "Firmware semantic version minor")
@@ -170,6 +188,7 @@ add_executable(b1
     App/protocol/rk/idd_session.c
     App/protocol/rk/state_machine.c
     App/tasks/pc/tcp_task.c
+    App/tasks/pc/b1_maintenance.c
     App/tasks/rk/rk_task.c
     App/tasks/rk/rk_timing_readback.c
     App/tasks/rk/rk_idd.c
@@ -215,6 +234,7 @@ target_include_directories(b1 PRIVATE
     App/tasks
     App/tasks/rk
     App/tasks/common
+    App/tasks/pc
     App/protocol/b2
     App/protocol/common
     App/protocol/serial_net
@@ -241,6 +261,7 @@ target_compile_definitions(b1 PRIVATE
     USE_PWR_LDO_SUPPLY
     # 与V2真实网络验收保持一致，限制畸形JSON的递归内存占用。
     CJSON_NESTING_LIMIT=16
+    B1_MAINTENANCE=1
     B1_RK_UART=${B1_RK_UART}
     B1_LOG_DEFAULT_SOURCE=${B1_LOG_DEFAULT_VALUE}
 )
@@ -259,9 +280,13 @@ target_link_libraries(b1 m)
 target_link_options(b1 PRIVATE -Wl,-Map=b1.map -Wl,-u,_printf_float -Wl,-u,_scanf_float)
 set_target_properties(b1 PROPERTIES ADDITIONAL_CLEAN_FILES b1.map)
 
-# 产出PC/量产工具可直接写入W25Q256的76字节版本载荷及校验清单。
+# 同一 App 生成签名网络包、首刷合并镜像和 76 字节版本载荷。
 add_custom_command(TARGET b1 POST_BUILD
-    COMMAND ${CMAKE_OBJCOPY} -O binary $<TARGET_FILE:b1> ${CMAKE_BINARY_DIR}/b1.bin
+    BYPRODUCTS "${CMAKE_BINARY_DIR}/b1-app.ota" "${CMAKE_BINARY_DIR}/b1.bin"
+               "${CMAKE_BINARY_DIR}/b1.manifest.json" "${CMAKE_BINARY_DIR}/b1.version.bin"
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/ota_package.py pack
+            --key "${ota_key}" --public-header "${ota_public}" --elf $<TARGET_FILE:b1>
+            --objcopy ${CMAKE_OBJCOPY} --version "${FIRMWARE_VERSION_MAJOR}.${FIRMWARE_VERSION_MINOR}.${FIRMWARE_VERSION_PATCH}"
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_firmware_manifest.py
             --image ${CMAKE_BINARY_DIR}/b1.bin
             --json ${CMAKE_BINARY_DIR}/b1.manifest.json
@@ -270,9 +295,18 @@ add_custom_command(TARGET b1 POST_BUILD
             --build-time "${FIRMWARE_BUILD_TIME_UTC}"
             --build-id "${CMAKE_BUILD_TYPE}"
             --target "b1-h743"
-    COMMENT "Generating B1 firmware CRC32 manifest and W25Q256 version payload"
+    COMMENT "生成 B1 签名网络升级包、合并镜像和版本清单"
     VERBATIM
 )
+set_property(TARGET b1 APPEND PROPERTY LINK_DEPENDS "${ota_public}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/ota_package.py")
 
 # 最终ELF/BIN同时包含精简Boot和单App。
 include(boot/minimal_boot.cmake)
+
+target_sources(b1 PRIVATE BSP/Flash/b1_ota.c
+    Middlewares/Third_Party/micro-ecc/uECC.c Middlewares/Third_Party/bcon-sha256/sha256.c)
+target_include_directories(b1 PRIVATE "${CMAKE_BINARY_DIR}/ota-key"
+    Middlewares/Third_Party/micro-ecc Middlewares/Third_Party/bcon-sha256)
+target_compile_definitions(b1 PRIVATE uECC_PLATFORM=uECC_arch_other uECC_WORD_SIZE=4
+    uECC_SUPPORTS_secp160r1=0 uECC_SUPPORTS_secp192r1=0 uECC_SUPPORTS_secp224r1=0
+    uECC_SUPPORTS_secp256k1=0 uECC_SUPPORT_COMPRESSED_POINT=0)

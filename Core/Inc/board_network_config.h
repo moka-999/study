@@ -32,6 +32,8 @@
 /* 独立纯文本调试控制台，与正式PC连接各自接手一个客户端。 */
 
 #define B1_DEBUG_TCP_PORT 8889U
+/* 独立维护口，仅本机处理，不向 RK 转发。 */
+#define B1_MAINT_TCP_PORT 8890U
 
 /* 1：MCU保留IP/TCP，EDK经以太帧分流联网；0：沿用独占IP交接。 */
 #ifndef B1_SERIAL_NET_KEEP_TCP

@@ -23,6 +23,11 @@ int pc_site_enabled(void)
     return s_state == SITE_OPEN;
 }
 
+int pc_site_maintenance_busy(void)
+{
+    return s_state == SITE_CLOSING || s_state == SITE_STOP_FAILED || s_count != 0U;
+}
+
 static void apply_site_outputs(uint8_t enabled, uint8_t mirror_mask)
 {
     _Static_assert(RESULT_LED_LPDDR0 == 0 && RESULT_LED_LPDDR1 == 1 && PC_SITE_MIRROR_COUNT == 2U,

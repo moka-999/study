@@ -78,6 +78,8 @@ void pc_test_chip_info_sent(void);
 void pc_test_service_disconnected(void);
 /* 1=准备电源、执行中、结果待组包或超时后状态未知；0=无本服务在途请求。 */
 int pc_test_service_busy(void);
+/* 仅 TCP 上下文调用，含整个测试轮、Shmoo 点间空档和停机收尾。 */
+int pc_test_maintenance_busy(void);
 /* 唯一TCP任务调用。写入以CRLF结尾的只读测试快照，建议提供256字节。 */
 void pc_test_format_status(char *out, size_t capacity);
 

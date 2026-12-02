@@ -1,4 +1,7 @@
 #include "b2_service.h"
+#ifdef B1_MAINTENANCE
+#include "b1_maintenance.h"
+#endif
 #include "b2_task.h"
 #include "FreeRTOS.h"
 #include "queue.h"
@@ -96,6 +99,9 @@ static b2_status_t apply_request(const b2_request_t *request, int connected,
 //connect：0表示无PC连接，1表示已接受PC连接
 void b2_service_poll(int connected)
 {
+#ifdef B1_MAINTENANCE
+    connected |= b1_maintenance_active();
+#endif
     b2_request_t request;
     int received = s_requests && xQueueReceive(s_requests, &request, 0U) == pdPASS;
     if (!received && !s_thermal_mask) return;

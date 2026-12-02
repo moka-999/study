@@ -319,6 +319,11 @@ int pc_test_service_busy(void)
     return s_test.active != 0U;
 }
 
+int pc_test_maintenance_busy(void)
+{
+    return s_round_active || s_stop.active || s_shmoo.phase != SHMOO_IDLE || s_test.active;
+}
+
 const cJSON *pc_test_service_timing_parameters(void)
 {
     return s_test.timing_parameters;

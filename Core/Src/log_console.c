@@ -1,5 +1,6 @@
 /* USART1与TCP调试控制台共用命令执行，各自保存输入、来源和控制回复。 */
 #include "log_console.h"
+#include "b1_maintenance.h"
 #include "net_console.h"
 #include "network_config.h"
 #include "handoff_mcu.h"
@@ -51,6 +52,8 @@ static unsigned s_next_status;
 static console_t *s_rk_owner, *s_status_owner;
 static uint32_t s_status_session;
 static uint8_t s_started;
+static uint8_t s_reset_pending;
+static uint32_t s_reset_requested_ms;
 static uint8_t s_site_enabled = 1U;
 static power_slot_t s_power, s_force;
 /* 写 W25 时仍需接收 RK 日志；由短时后台任务处理，每次只接受一个请求。 */
@@ -199,6 +202,7 @@ void log_console_start(void)
     memset(&s_power, 0, sizeof(s_power));
     memset(&s_force, 0, sizeof(s_force));
     memset(&s_func, 0, sizeof(s_func));
+    s_reset_pending = 0U;
     s_started = 1U;
     taskEXIT_CRITICAL();
     (void)log_console_write(banner, sizeof(banner) - 1U);
@@ -330,7 +334,7 @@ static void queue_boot_ip(console_t *console, const char *address)
 {
     if (!address[0] || strlen(address) >= sizeof(s_boot_ip.address)) {
         console->reply = "\r\n[bootip] use: set bootip A.B.C.D\r\n";
-    } else if (s_boot_ip.owner) {
+    } else if (s_boot_ip.owner || s_reset_pending || b1_maintenance_active()) {
         console->reply = "\r\n[bootip] busy\r\n";
     } else {
         strcpy(s_boot_ip.address, address);
@@ -388,6 +392,16 @@ static void finish_command(console_t *console)
         }
     } else if (!console->discard_line && strcmp(console->command, "test status") == 0) {
         queue_debug(console);
+    } else if (!console->discard_line && strcmp(console->command, "reset mcu") == 0) {
+        /* MCU 模式下只认完整行。提示先入本会话的队列，再留时间给 TCP 或串口发送。 */
+        static const char accepted[] = "\r\n[reset] accepted\r\n";
+        if (!s_reset_pending && !b1_maintenance_active() && !s_boot_ip.owner &&
+            output(console, accepted, sizeof(accepted) - 1U, 0) > 0) {
+            s_reset_requested_ms = HAL_GetTick();
+            s_reset_pending = 1U;
+        } else {
+            console->reply = "\r\n[reset] busy\r\n";
+        }
     } else if (!s_site_enabled) {
         console->reply = "\r\n[log] siteDisabled\r\n";
     } else if (!console->discard_line && (strncmp(console->command, "func ", 5U) == 0 ||
@@ -423,7 +437,7 @@ static void finish_command(console_t *console)
     } else if (!console->discard_line && strncmp(console->command, "led ", 4U) == 0) {
         console->reply = apply_led_command(console, console->command);
     } else {
-        console->reply = "\r\n[log] use: log mcu | log rk | status | test status | func <name> | check <timing|all> | set <timing|freq> <value> | set bootip <ip> | start rk [LPDDR4|LPDDR4X] | end rk [force] | net rk | net mcu | led 0|1|2|all 00|01|10|11|off|pass|fail|normal|hot\r\n";
+        console->reply = "\r\n[log] use: log mcu | log rk | status | test status | func <name> | check <timing|all> | set <timing|freq> <value> | set bootip <ip> | start rk [LPDDR4|LPDDR4X] | end rk [force] | reset mcu | net rk | net mcu | led <target> <mode>\r\n";
     }
     /* 确认串排在既有TX尾部；队列满则下一轮重试，期间不加入新日志。
      * 命令洪泛时只保留最新控制回复，实际选择以最后一条有效命令为准。 */
@@ -538,6 +552,10 @@ void log_console_process(void)
 {
     uint8_t buffer[UART_RX_BUF_SIZE];//解析日志的临时缓冲区 1600字节
     if (!s_started) return;
+    if (s_reset_pending && HAL_GetTick() - s_reset_requested_ms >= 300U) {
+        NVIC_SystemReset();
+        return;
+    }
 
     taskENTER_CRITICAL();
     //0--串口 1--8889 2-8889  seesion是当前consoles的会话号，相同则处理后续命令
@@ -584,6 +602,14 @@ void log_console_process(void)
                    power == PWR_CTRL_STATE_ON;//第一路电源和第二路电源和电源已开启
     rk_ddr_capacity_observe(powered, buffer, length);//容量捕获入口
     if (length > 0) (void)write_source(LOG_SOURCE_RK, buffer, (size_t)length, LOG_TX_CHUNK_SIZE);
+}
+
+int log_console_reset_pending(void)
+{
+    taskENTER_CRITICAL();
+    int pending = s_reset_pending != 0U;
+    taskEXIT_CRITICAL();
+    return pending;
 }
 
 int log_console_take_status_request(void)

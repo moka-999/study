@@ -169,6 +169,9 @@ static void build_report(uint32_t now)
     taskEXIT_CRITICAL();
 
     report_memory(now);
+    char uid[25];
+    board_uid_text(uid);
+    report_append("[MCU] uid=%s\r\n", uid);
     report_append("[slot] code=%u candidateSite=%u assignedSite=%u (0=unassigned)\r\n",
                   (unsigned int)slot, (unsigned int)slot + 1U,
                   (unsigned int)b2_service_site_id());

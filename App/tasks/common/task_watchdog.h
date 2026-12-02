@@ -19,5 +19,7 @@ void task_watchdog_prepare(uint32_t expected_mask);
 void task_watchdog_progress(uint32_t task_id);
 /** 仅喂狗任务每500ms调用；1允许喂狗、0停止，失败锁存至MCU复位。 */
 int task_watchdog_can_feed(void);
+/* 已创建的四个必要任务均有新鲜进展；不使用启动宽限作为升级成功证据。 */
+int task_watchdog_services_ready(void);
 
 #endif

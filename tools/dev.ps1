@@ -125,6 +125,7 @@ $namedElf = Join-Path $buildDir "b1_$testIp.elf"
 Copy-Item -LiteralPath (Join-Path $buildDir 'b1.elf') -Destination $namedElf -Force
 Write-Host "B1本地调试地址：${testIp}:8888；B2配置后仍可动态切换。"
 Write-Host "完整Boot+App：$(Join-Path $buildDir 'b1.elf')、$image"
+Write-Host "Debug 工具网络升级包：$(Join-Path $buildDir 'b1-app.ota')"
 if ($Task -eq 'flash') {
     $download = @('-B', '-X', 'utf8', (Join-Path $PSScriptRoot 'direct_flash.py'),
         '--image', $image, '--target', 'b1-h743', '--confirm-idle', 'YES',

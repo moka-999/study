@@ -36,15 +36,29 @@ void task_watchdog_progress(uint32_t task_id)
     taskEXIT_CRITICAL();
 }
 
-int task_watchdog_can_feed(void)
+static int services_ready(uint32_t now)
 {
-    taskENTER_CRITICAL();
-    uint32_t now = HAL_GetTick();
     int ready = (s_watchdog.seen_mask & s_watchdog.expected_mask) == s_watchdog.expected_mask;
     for (uint32_t i = 0U; i < TASK_WATCHDOG_COUNT; ++i) {
         if ((s_watchdog.expected_mask & (1UL << i)) != 0U &&
             (uint32_t)(now - s_watchdog.progress_ms[i]) > TASK_STALE_MS) ready = 0;
     }
+    return ready && !s_watchdog.failed;
+}
+
+int task_watchdog_services_ready(void)
+{
+    taskENTER_CRITICAL();
+    int ready = services_ready(HAL_GetTick());
+    taskEXIT_CRITICAL();
+    return ready;
+}
+
+int task_watchdog_can_feed(void)
+{
+    taskENTER_CRITICAL();
+    uint32_t now = HAL_GetTick();
+    int ready = services_ready(now);
     if (ready) s_watchdog.observing = 1U;
     else if (s_watchdog.observing ||
              (uint32_t)(now - s_watchdog.start_ms) >= TASK_START_GRACE_MS)

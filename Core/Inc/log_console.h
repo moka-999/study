@@ -15,6 +15,8 @@
 
 /* 默认任务在uart_start_all()后调用一次；不初始化硬件，不访问电源或Flash。 */
 void log_console_start(void);
+/* 返回 1 表示人工复位已受理、正在给原会话回包，此时禁止开启升级事务。 */
+int log_console_reset_pending(void);
 
 /* 010C按站点状态放行各控制台的电源、网络交接、时序查询和验灯命令；关站仍可选日志和看status。 */
 void log_console_set_site_enabled(uint8_t enabled);

@@ -1,5 +1,8 @@
 /* 同IP串口网卡：正式SLT或net rk预约后按阶段接管RK协议口，电源仍走正式流程。 */
 #include "handoff_mcu.h"
+#ifdef B1_MAINTENANCE
+#include "b1_maintenance.h"
+#endif
 #include "handoff_rk.h"
 #include "handoff_state.h"
 #include "serial_net.h"
@@ -322,7 +325,11 @@ void handoff_mcu_tcp_poll(int connected, int listener_open)
     if (command != HANDOFF_COMMAND_NONE) {
         int accepted;
         taskENTER_CRITICAL();
-        if (!pc_site_enabled() || automatic || s_stopping) accepted = 0; /* 关站、正式SLT及停机优先。 */
+        if (
+#ifdef B1_MAINTENANCE
+            b1_maintenance_active() ||
+#endif
+            !pc_site_enabled() || automatic || s_stopping) accepted = 0; /* 关站、正式SLT及停机优先。 */
         else if (command == HANDOFF_COMMAND_RK) {
             accepted = handoff_state_arm(&s_state, off,
                 idle && uart_tx_idle(UART_PORT_RK_PROTOCOL));

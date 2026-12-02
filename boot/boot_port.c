@@ -1,4 +1,5 @@
 #include "boot_port.h"
+#include "b1_ota.h"
 #include "boot_fru.h"
 #include "boot_vectors.h"
 #include "board_storage_config.h"
@@ -138,16 +139,19 @@ int boot_nor_read(void *ctx, uint32_t address, uint8_t *data, uint32_t bytes)
         uint32_t n = bytes < 1024U ? bytes : 1024U;
         if (nor_command(0x13U, 1, address, data, NULL, n, 0) != 0) return -1;
         data += n; address += n; bytes -= n;
-        
+        IWDG1->KR = 0xAAAAU;
+
     }
     return 0;
 }
 
 static int writable_nor(uint32_t address, uint32_t bytes)
 {
-    return bytes != 0U && address >= FLASH_LAYOUT_FRU_SLOT_A &&
-           address < FLASH_LAYOUT_FRU_SLOT_B + 4096U &&
-           bytes <= FLASH_LAYOUT_FRU_SLOT_B + 4096U - address;
+    if (bytes == 0U) return 0;
+    uint32_t end = FLASH_LAYOUT_RESERVED_FIRMWARE_BASE + FLASH_LAYOUT_RESERVED_FIRMWARE_SIZE;
+    if (address >= FLASH_LAYOUT_RESERVED_FIRMWARE_BASE && address < end) return bytes <= end - address;
+    end = FLASH_LAYOUT_FRU_SLOT_B + 4096U;
+    return address >= FLASH_LAYOUT_FRU_SLOT_A && address < end && bytes <= end - address;
 }
 
 int boot_nor_program(void *ctx, uint32_t address, const uint8_t *data, uint32_t bytes)
@@ -161,7 +165,7 @@ int boot_nor_program(void *ctx, uint32_t address, const uint8_t *data, uint32_t 
         if (nor_write_enable() != 0 || nor_command(0x02U, 1, address, NULL, data, n, 0) != 0 ||
             nor_ready(20U) != 0 || boot_nor_read(NULL, address, verify, n) != 0) return -1;
         for (uint32_t i = 0; i < n; ++i) if (verify[i] != data[i]) return -1;
-        address += n; data += n; bytes -= n; 
+        address += n; data += n; bytes -= n;
     }
     return 0;
 }
@@ -178,7 +182,170 @@ int boot_nor_erase(void *ctx, uint32_t address)
         if (boot_nor_read(NULL, address + offset, verify, sizeof(verify)) != 0) return -1;
         for (uint32_t i = 0U; i < sizeof(verify); ++i) if (verify[i] != 0xFFU) return -1;
     }
-    
+
+    return 0;
+}
+
+
+#define RAM_CODE __attribute__((section(".ramfunc"), noinline))
+#define FLASH_ERRORS (FLASH_SR_WRPERR | FLASH_SR_PGSERR | FLASH_SR_STRBERR | FLASH_SR_INCERR | \
+    FLASH_SR_OPERR | FLASH_SR_RDPERR | FLASH_SR_RDSERR | FLASH_SR_SNECCERR | \
+    FLASH_SR_DBECCERR | FLASH_SR_CRCRDERR)
+
+/* 从 AXI SRAM 擦写内部 App。复制调用前已对 App 地址和 32 字节编程单元限界。 */
+static RAM_CODE int flash_operation(uint32_t address, const uint32_t *data)
+{
+    uint32_t primask = __get_PRIMASK(); __disable_irq();
+    int bank2 = address >= 0x08100000U;
+    volatile uint32_t *sr = bank2 ? &FLASH->SR2 : &FLASH->SR1;
+    volatile uint32_t *cr = bank2 ? &FLASH->CR2 : &FLASH->CR1;
+    volatile uint32_t *ccr = bank2 ? &FLASH->CCR2 : &FLASH->CCR1;
+    volatile uint32_t *key = bank2 ? &FLASH->KEYR2 : &FLASH->KEYR1;
+    if ((*sr & (FLASH_SR_BSY | FLASH_SR_QW)) != 0U) {
+        __set_PRIMASK(primask);
+        return -1;
+    }
+    if ((*cr & FLASH_CR_LOCK) != 0U) {
+        *key = 0x45670123U;
+        *key = 0xCDEF89ABU;
+    }
+    if ((*cr & FLASH_CR_LOCK) != 0U) {
+        __set_PRIMASK(primask);
+        return -1;
+    }
+    *ccr = FLASH_ERRORS | FLASH_SR_EOP;
+    *cr &= ~(FLASH_CR_PG | FLASH_CR_SER | FLASH_CR_SNB | FLASH_CR_PSIZE | FLASH_CR_FW);
+    if (data == NULL) {
+        uint32_t sector = (address & 0xFFFFFU) / 0x20000U;
+        *cr |= FLASH_CR_SER | FLASH_CR_PSIZE_1 | (sector << FLASH_CR_SNB_Pos);
+        *cr |= FLASH_CR_START;
+    } else {
+        *cr |= FLASH_CR_PG;
+        __DSB();
+        __ISB();
+        volatile uint32_t *destination = (volatile uint32_t *)address;
+        for (uint32_t i = 0; i < 8U; ++i)
+            destination[i] = data[i];
+        __DSB();
+        __ISB();
+    }
+    uint32_t start = DWT->CYCCNT;
+    while ((*sr & (FLASH_SR_BSY | FLASH_SR_QW)) != 0U) {
+        if ((uint32_t)(DWT->CYCCNT - start) > 5000U * 64000U) {
+            SCB->AIRCR = (0x5FAUL << SCB_AIRCR_VECTKEY_Pos) | SCB_AIRCR_SYSRESETREQ_Msk;
+            __DSB();
+            for (;;) {
+                __NOP();
+            }
+        }
+    }
+    int result = (*sr & FLASH_ERRORS) == 0U ? 0 : -1;
+    *ccr = FLASH_ERRORS | FLASH_SR_EOP;
+    *cr &= ~(FLASH_CR_PG | FLASH_CR_SER | FLASH_CR_SNB);
+    *cr |= FLASH_CR_LOCK;
+    __DSB();
+    __ISB();
+    __set_PRIMASK(primask);
+    return result;
+}
+
+static int ota_erase_internal(uint32_t off)
+{
+    if (off >= B1_OTA_MAX_BYTES || (off & 0x1FFFFU)) return -1;
+    IWDG1->KR = 0xAAAAU;
+    return flash_operation(B1_OTA_APP_BASE + off, NULL);
+}
+
+static int ota_write_internal(uint32_t off, const uint8_t *data, uint32_t len)
+{
+    if ((off & 31U) || !len || len > B1_OTA_MAX_BYTES || off > B1_OTA_MAX_BYTES - len) return -1;
+    for (uint32_t i = 0; i < len; i += 32U) {
+        uint32_t word[8];
+        uint32_t n = len - i < 32U ? len - i : 32U;
+        memset(word, 0xFF, sizeof(word));
+        memcpy(word, data + i, n);
+        if (flash_operation(B1_OTA_APP_BASE + off + i, word)) return -1;
+        IWDG1->KR = 0xAAAAU;
+    }
+    return 0;
+}
+
+static volatile uint32_t guarded_error, guarded_address;
+extern uint32_t boot_guarded_load(uint32_t address);
+extern char boot_load_instruction[], boot_load_resume[];
+
+/** 仅恢复受控LDR的精确ECC总线错误；其他异常停在维护，绝不跳过任意指令。 */
+void boot_fault(uint32_t *frame)
+{
+    uint32_t error = FLASH->SR1 | FLASH->SR2;
+    if (guarded_address >= B1_OTA_APP_BASE && guarded_address < 0x08200000U &&
+        frame[6] == (uint32_t)boot_load_instruction && (SCB->CFSR & SCB_CFSR_PRECISERR_Msk) != 0U &&
+        (error & FLASH_SR_DBECCERR) != 0U) {
+        guarded_error = 1U;
+        FLASH->CCR1 = FLASH_SR_DBECCERR | FLASH_SR_SNECCERR;
+        FLASH->CCR2 = FLASH_SR_DBECCERR | FLASH_SR_SNECCERR;
+        SCB->CFSR = SCB->CFSR;
+        SCB->HFSR = SCB_HFSR_FORCED_Msk;
+        frame[0] = 0U;
+        frame[6] = (uint32_t)boot_load_resume;
+        __DSB();
+        return;
+    }
+    boot_diag[1] = 0xE5U;
+    boot_diag[2] = 0xECCFFFFFU;
+    for (;;) {
+        __WFI();
+    }
+}
+
+static int ota_read_internal(uint32_t off, uint8_t *data, uint32_t bytes)
+{
+    uint32_t address = B1_OTA_APP_BASE + off;
+    if (data == NULL || address < B1_OTA_APP_BASE || address >= 0x08200000U ||
+        bytes > 0x08200000U - address)
+        return -1;
+    FLASH->CCR1 = FLASH_ERRORS;
+    FLASH->CCR2 = FLASH_ERRORS;
+    while (bytes != 0U) {
+        uint32_t aligned = address & ~3U, shift = address & 3U;
+        guarded_error = 0U;
+        guarded_address = aligned;
+        __DSB();
+        uint32_t value = boot_guarded_load(aligned);
+        guarded_address = 0U;
+        if (guarded_error != 0U || ((FLASH->SR1 | FLASH->SR2) & FLASH_ERRORS) != 0U) return -1;
+        uint32_t n = 4U - shift;
+        if (n > bytes) n = bytes;
+        for (uint32_t i = 0; i < n; ++i)
+            data[i] = (uint8_t)(value >> (8U * (shift + i)));
+        data += n;
+        address += n;
+        bytes -= n;
+    }
+    IWDG1->KR = 0xAAAAU;
+    return 0;
+}
+static int ota_read(uint32_t at, uint8_t *p, uint32_t n) { return boot_nor_read(NULL, at, p, n); }
+static int ota_write(uint32_t at, const uint8_t *p, uint32_t n)
+{
+    return boot_nor_program(NULL, at, p, n);
+}
+static int ota_erase(uint32_t at) { return boot_nor_erase(NULL, at); }
+
+int boot_ota_prepare(void)
+{
+    const ota_io_t io = {ota_read, ota_write, ota_erase};
+    const b1_ota_internal_t internal = {(const uint8_t *)B1_OTA_FACTORY_HEADER, ota_read_internal,
+                                        ota_erase_internal, ota_write_internal};
+    int trial = b1_ota_boot(&io, &internal);
+    if (trial <= 0) return trial;
+    /* 只在试运行跳转前启用约 32 秒看门狗。它限制失联时长，不延迟正常启动。 */
+    IWDG1->KR = 0xCCCCU;
+    IWDG1->KR = 0x5555U;
+    IWDG1->PR = 6U;
+    IWDG1->RLR = 4095U;
+    if (wait_bits(&IWDG1->SR, 7U, 0U, 100U)) return -1;
+    IWDG1->KR = 0xAAAAU;
     return 0;
 }
 
@@ -194,14 +361,16 @@ static int write_fru(flash_if_t *flash, uint32_t address, const uint8_t *data, u
     static uint8_t sector[4096];
     /* 记录层一次只写一个FRU扇区；先读整扇区，保留记录之外的数据。 */
     if (data == NULL || (address != FLASH_LAYOUT_FRU_SLOT_A && address != FLASH_LAYOUT_FRU_SLOT_B) ||
-        size == 0U || size > sizeof(sector)) return -1;
+        size == 0U || size > sizeof(sector))
+        return -1;
     if (boot_nor_read(NULL, address, sector, sizeof(sector)) != 0) return -1;
     if (memcmp(sector, data, size) == 0) return 0;
     memcpy(sector, data, size);
     if (boot_nor_erase(NULL, address) != 0) return -1;
     for (unsigned offset = 0U; offset < sizeof(sector); offset += 256U) {
         int erased = 1;
-        for (unsigned i = 0U; i < 256U; ++i) if (sector[offset + i] != 0xFFU) erased = 0;
+        for (unsigned i = 0U; i < 256U; ++i)
+            if (sector[offset + i] != 0xFFU) erased = 0;
         if (!erased && boot_nor_program(NULL, address + offset, sector + offset, 256U) != 0) return -1;
     }
     return 0;
@@ -224,11 +393,14 @@ _Noreturn void boot_jump(uint32_t stack, uint32_t entry)
     QUADSPI->CR = 0U;
 #endif
     SCB->VTOR = BOOT_APP_BASE;
-    __DSB(); __ISB();
+    __DSB();
+    __ISB();
     /* MSP切换后不可再使用C栈；所有寄存器参数在此之前已求值。 */
     __asm__ volatile("movs r2, #0\n"
                      "msr control, r2\nmsr basepri, r2\nmsr faultmask, r2\n"
                      "msr msp, %0\ndsb\nisb\ncpsie i\nbx %1\n"
-                     : : "r"(stack), "r"(entry) : "r2", "memory");
+                     :
+                     : "r"(stack), "r"(entry)
+                     : "r2", "memory");
     __builtin_unreachable();
 }

@@ -18,6 +18,7 @@
 #include "flash_bsp.h"
 #include "log_console.h"
 #include "net_console.h"
+#include "b1_maintenance.h"
 #include "board_diagnostics.h"
 #include "board_identity.h"
 #include "b2_service.h"
@@ -55,6 +56,7 @@ static void StartDefaultTask(void *argument)
     (void)log_console_write(network_start, sizeof(network_start) - 1U);
     MX_LWIP_Init();
     net_console_start();
+    b1_maintenance_network_ready();
     (void)log_console_write(network_done, sizeof(network_done) - 1U);
 
     /* 初始化完成后，PG6在开站期间指示MCU就绪，与RK上电及测试结果无关。 */
@@ -73,14 +75,14 @@ static void StartDefaultTask(void *argument)
     }
 }
 
-#if BOARD_IWDG_ENABLE
-/* IWDG由main启动；每500ms检查必要任务进展，超期停止喂狗。
+#if BOARD_IWDG_ENABLE || defined(B1_MAINTENANCE)
+/* IWDG由正式业务配置或Boot试运行启动；每500ms检查必要任务进展，超期停止喂狗。
  * OFF时也监督RK任务自身调度，不要求RK设备实际在线。 */
 static void StartWatchdogTask(void *argument)
 {
     (void)argument;
     for (;;) {
-        if (task_watchdog_can_feed()) IWDG1->KR = 0xAAAAU;
+        if (task_watchdog_can_feed() && b1_maintenance_watchdog_can_feed()) IWDG1->KR = 0xAAAAU;
         vTaskDelay(pdMS_TO_TICKS(500U));
     }
 }
@@ -91,7 +93,7 @@ void MX_FREERTOS_Init(void)
     /* cJSON全局分配器必须在任何任务创建前切换到AXI SRAM中的FreeRTOS堆。 */
     pc_json_configure_allocator(pvPortMalloc, vPortFree);
     if (flash_transaction_prepare() != 0) Error_Handler();
-#if BOARD_IWDG_ENABLE
+#if BOARD_IWDG_ENABLE || defined(B1_MAINTENANCE)
     task_watchdog_prepare(TASK_WATCHDOG_ALL);
 #endif
     if (!b2_service_prepare() || !handoff_mcu_prepare()) Error_Handler();
@@ -120,8 +122,9 @@ void MX_FREERTOS_Init(void)
         Error_Handler();
     }
     /* B2独立SPI任务使用4KiB栈，不进入RK的队列、流水号或结果处理。 */
+    if (xTaskCreate(b1_maintenance_task, "maintenance", 3072U, NULL, 2U, NULL) != pdPASS) Error_Handler();
     if (xTaskCreate(StartB2Task, "b2", 1024, NULL, 4, NULL) != pdPASS) Error_Handler();
-#if BOARD_IWDG_ENABLE
+#if BOARD_IWDG_ENABLE || defined(B1_MAINTENANCE)
     if (xTaskCreate(StartWatchdogTask, "watchdog", 256, NULL, 25, NULL) != pdPASS)
         Error_Handler();
 #endif

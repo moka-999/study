@@ -115,7 +115,7 @@ int main(void)
     MX_IWDG_Init();
     board_diagnostics_boot_stage("IWDG enabled");
 #else
-    board_diagnostics_boot_stage("IWDG disabled (debug)");
+    board_diagnostics_boot_stage("IWDG startup: Boot trial only (debug)");
 #endif
     require_ok(result_led_init(&s_result_led_map));
 

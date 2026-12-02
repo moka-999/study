@@ -14,6 +14,7 @@ B1 的 MCU 是 TCP 服务端。8888 接一个正式测试客户端，8889 可同
 
 | 命令 | 行为 |
 |---|---|
+| `reset mcu` | 在 MCU 模式复位整块 B1，中断运行中的测试、关闭 RK/DDR 并断开 TCP。受理后先回 `[reset] accepted`，升级占用或启动 IP 写入期间回 `[reset] busy`。Debug 工具可按同一 MCU 的 UID、MAC 和启动时间核对复位。[网络维护](mcu_network_update.md) |
 | `status` | 显示当前运行 IP、下次启动 IP、调试连接数和掉字节计数，以及三轨 AD 原始电压、补偿系数、上报电压和 PAC VBUS。 |
 | `set bootip 192.168.1.218` | 在 MCU 模式下保存下次启动的静态 IPv4，串口和 8889 均可使用。等待保存成功再复位。当前连接继续使用原地址。启动后 B2 仍可通过 SPI 配置运行 IP。 |
 | `test status` | 向请求端显示整轮状态、当前算法和阶段。FUNC 的 `progress` 是最近一次收到的有效百分比，尚无进度时显示 `--`。Shmoo 另列当前坐标和已上报点数/总点数。 |
