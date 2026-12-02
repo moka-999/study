@@ -122,7 +122,7 @@ int tlv_pack(tlv_frame_t *frame, uint16_t type, const uint8_t *value, uint16_t v
  */
 int tlv_pack_frame(const tlv_frame_t *in, uint64_t seq, uint8_t *out, uint16_t out_max);
 /* Value前两字节为小端cmd，之后原样复制0..1018字节参数；仅做编码，
- * 不批准命令可执行性。任务层按命令目录发送1..36编号命令。
+ * 任务层按命令目录决定哪些编号可以执行。
  * 返回完整帧长度，错误为0；data_len为0时data可为NULL。
  */
 int tlv_pack_cmd(uint16_t cmd, const uint8_t *data, uint16_t data_len,

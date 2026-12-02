@@ -20,6 +20,8 @@
 #include "app_tasks.h"
 #include "lwip/sockets.h"
 #include "lwip/netif.h"
+#include "b1_tcp_progress.h"
+#include "pc_command.h"
 #include "pc_dispatch.h"
 #include "pc_trace.h"
 #include "pc_state_machine.h"
@@ -33,6 +35,61 @@
 
 #define RX_BUF_SIZE 1024
 #define PC_MCU_TX_SEQUENCE_FIRST 1U
+#define PC_KEEP_IDLE_S 15
+#define PC_KEEP_INTERVAL_S 5
+#define PC_KEEP_COUNT 3
+#define PC_RESULT_ACK_STALL_MS 30000U
+
+typedef struct {
+    int waiting;
+    uint32_t end_sequence, last_ack;
+    TickType_t last_progress;
+} pc_result_ack_t;
+
+/* 空闲的活连接由 PC 的 TCP 栈自动应答，算法时长及业务心跳 JSON 不参与判活。 */
+static int pc_enable_keepalive(int fd)
+{
+    const int enable = 1, idle = PC_KEEP_IDLE_S, interval = PC_KEEP_INTERVAL_S;
+    const int count = PC_KEEP_COUNT;
+    return setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &enable, sizeof(enable)) == 0 &&
+           setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle)) == 0 &&
+           setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval)) == 0 &&
+           setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count)) == 0;
+}
+
+/* 完整 0105/0109 入队时记住末字节边界。后续心跳等新报文不会移动该边界。 */
+static const char *pc_check_result_ack(int fd, pc_result_ack_t *ack, int just_queued)
+{
+    if (!just_queued && !ack->waiting) return NULL;
+    if (!pc_dispatch_result_pending()) {
+        ack->waiting = 0;
+        return NULL;
+    }
+    b1_tcp_progress_t progress;
+    socklen_t length = sizeof(progress);
+    if (getsockopt(fd, IPPROTO_TCP, B1_TCP_TX_PROGRESS, &progress, &length) != 0)
+        return "resultAckUnavailable";
+
+    TickType_t now = xTaskGetTickCount();
+    if (just_queued) {
+        ack->waiting = 1;
+        ack->end_sequence = progress.next_sequence;
+    }
+    /* TCP 窗口远小于 2^31，按 32 位差值可跨序号回绕比较累计 ACK。 */
+    if ((int32_t)(progress.acknowledged - ack->end_sequence) >= 0) {
+        ack->waiting = 0;
+        pc_dispatch_result_acked();
+    } else if (just_queued || progress.acknowledged != ack->last_ack) {
+        ack->last_ack = progress.acknowledged;
+        ack->last_progress = now;
+    } else if (now - ack->last_progress >= pdMS_TO_TICKS(PC_RESULT_ACK_STALL_MS)) {
+        /* 对端停滞且有未确认数据，释放旧 PCB，留给下一连接用新 Seq 补整帧。 */
+        const struct linger abort_close = {1, 0};
+        (void)setsockopt(fd, SOL_SOCKET, SO_LINGER, &abort_close, sizeof(abort_close));
+        return "resultAckTimeout";
+    }
+    return NULL;
+}
 
 /*
  * send()返回值是“本次实际送入TCP发送缓冲的字节数”，可能小于length，
@@ -181,6 +238,11 @@ void StartTcpServerTask(void *argument)
         listenfd = -1;
         TCP_DIAG(3, 0xBEEF0005);       /* 已连接 */
         pc_trace_connected((const uint8_t *)&peer.sin_addr.s_addr, ntohs(peer.sin_port));
+        if (!pc_enable_keepalive(connfd)) {
+            pc_trace_closed("keepaliveSetupFailed");
+            close(connfd);
+            continue;
+        }
         const char *close_reason = "protocolError";
 
         /*
@@ -205,6 +267,7 @@ void StartTcpServerTask(void *argument)
          * UINT32_MAX后按无符号规则回绕到0，接收端不得把0当成无效值。
          */
         uint32_t mcu_tx_sequence = PC_MCU_TX_SEQUENCE_FIRST;
+        pc_result_ack_t result_ack = {0};
         TickType_t pc_last_byte_tick = xTaskGetTickCount();
         uint8_t rx[RX_BUF_SIZE];
 
@@ -226,9 +289,24 @@ void StartTcpServerTask(void *argument)
                     close_reason = "sendFailed";
                     break;
                 }
+                if (async_response.command_id == PC_COMMAND_TEST_RESULT_REPORT ||
+                    async_response.command_id == PC_COMMAND_PARA_RESULT) {
+                    const char *reason = pc_check_result_ack(connfd, &result_ack, 1);
+                    if (reason != NULL) {
+                        close_reason = reason;
+                        break;
+                    }
+                }
                 ++mcu_tx_sequence;
             }
             int n = recv(connfd, rx, sizeof(rx), 0);
+            int rx_error = n < 0 ? errno : 0;
+            /* PC 可在同一 TCP 段确认结果并下发下一项；先释放结果缓存再处理命令。 */
+            const char *ack_error = pc_check_result_ack(connfd, &result_ack, 0);
+            if (ack_error != NULL && (n >= 0 || rx_error == EWOULDBLOCK || rx_error == EAGAIN)) {
+                close_reason = ack_error;
+                break;
+            }
 
             if (n > 0) {
                 int close_for_protocol_error = 0;
@@ -297,9 +375,9 @@ void StartTcpServerTask(void *argument)
                 TCP_DIAG(4, 0xBEEF00E5);
                 close_reason = "peerClosed";
                 break;
-            } else if (errno != EWOULDBLOCK && errno != EAGAIN) {
+            } else if (rx_error != EWOULDBLOCK && rx_error != EAGAIN) {
                 /* 负数且不是SO_RCVTIMEO产生的暂时无数据，属于真实socket错误。 */
-                pc_trace_rx_error(errno);
+                pc_trace_rx_error(rx_error);
                 TCP_DIAG(4, 0xBEEF00E6);
                 close_reason = "recvFailed";
                 break;

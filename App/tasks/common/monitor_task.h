@@ -12,7 +12,15 @@ typedef struct {
     uint32_t timestamp_ms; /* 当前有效电压/电流中较老的采集起点，HAL毫秒时基。 */
     pwr_ctrl_state_t power_state;
     memory_monitor_sample_t memory;
+    int32_t raw_voltage_mv[MEMORY_MONITOR_RAIL_COUNT]; /* 最近一次有效 AD 扫描，单位 mV。 */
+    uint8_t cal_valid_mask; /* 位 0..2 分别为 VDD1、VDD2、VDDQ 的已确认档。 */
+    uint8_t cal_gain_mask;  /* 位为 1 采用 1.010，未置位采用 1.000。 */
+    uint8_t cal_saved_mask; /* 已从 W25 读出或已写回验证的轨。 */
+    int cal_storage_status; /* 最近一次 W25 操作返回的 FLASH_STORE 状态。 */
 } monitor_snapshot_t;
+
+/* 执行算法和扫描期间由业务任务传 1 冻结选档，恢复空闲传 0。重复设置无副作用。 */
+void monitor_voltage_cal_freeze(int freeze);
 
 /* 监测任务最近一次发布时的器件状态；OFF时ready=0属于正常未启动。
  * adc_last_error保留历史非零ERROR，pac_last_error可能被后续操作覆盖；
@@ -66,6 +74,9 @@ void monitor_idd_cancel(void);
 void monitor_idd_finish(void);
 /** 复制并推进到期状态：1成功，0空指针；检查state及每项valid_count后使用。 */
 int monitor_idd_get(idd_stats_t *out);
+/* 仅用于 FUNC 最终结果：复制窗口统计，缺 AD 样本的轨使用同窗 PAC VBUS 的 mV 统计。
+ * 返回 1 表示已复制，0 表示空指针；两者都无样本时该轨 valid_count 仍为 0。 */
+int monitor_func_result_get(idd_stats_t *out);
 
 /**
  * @brief 调度前建立采样/电源/PC配置共用事务锁并绑定Boot DAC。

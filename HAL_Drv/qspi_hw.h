@@ -138,6 +138,10 @@ int qspi_erase_chip(void);
  */
 int qspi_write_page(uint32_t addr, const uint8_t *data, uint16_t len);
 
+/* 仅允许替换启动 IPv4 和电压校准各自的 A/B 扇区首页记录。一次擦除及编程并回读确认；
+ * addr 必须为专用副本起始地址，len 为 1..256，调用期间由上层持有 Flash 锁。 */
+int qspi_replace_app_config_record(uint32_t addr, const uint8_t *data, uint32_t len);
+
 /**
  * @brief 读取W25Q256任意字节范围；非对齐前缀走单线，其余走四线。
  * @param[in] addr Flash字节地址，整个范围不得超过32MiB。

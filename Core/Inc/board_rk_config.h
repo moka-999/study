@@ -4,7 +4,7 @@
 /* PC测试请求仍完整校验；0跳过15项普通时序设置，1按本轮参数发送。
  * 只控制FUNC/PARA/SLT的自动设置，不改变算法命令或电源时序。 */
 #ifndef B1_RK_TIMING_ENABLE
-#define B1_RK_TIMING_ENABLE 0
+#define B1_RK_TIMING_ENABLE 1
 #endif
 
 /* 0：RK查询0x35时回复int64的-1，使用RK默认频率；1：回复本轮Freq。

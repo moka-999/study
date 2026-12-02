@@ -1,6 +1,7 @@
 /* USART1与TCP调试控制台共用命令执行，各自保存输入、来源和控制回复。 */
 #include "log_console.h"
 #include "net_console.h"
+#include "network_config.h"
 #include "handoff_mcu.h"
 #include "rk_ddr_capacity.h"
 #include "rk_task_control.h"
@@ -52,6 +53,14 @@ static uint32_t s_status_session;
 static uint8_t s_started;
 static uint8_t s_site_enabled = 1U;
 static power_slot_t s_power, s_force;
+/* 写 W25 时仍需接收 RK 日志；由短时后台任务处理，每次只接受一个请求。 */
+static struct {
+    console_t *owner;
+    uint32_t session;
+    uint8_t queued;
+    char address[16];    /* 最长 15 个 IPv4 字符与结尾 NUL。 */
+    char reply[96];
+} s_boot_ip;
 /* 与RK单在途约束一致。算法名在领取后清空，槽位保留至终态已送达或原会话断开。 */
 static struct {
     console_t *owner;
@@ -102,6 +111,10 @@ static void flush_reply(console_t *console)
     }
     flush_power_reply(console, &s_power);
     flush_power_reply(console, &s_force);
+    if (s_boot_ip.owner == console && s_boot_ip.reply[0] &&
+        (console->session != s_boot_ip.session ||
+         output(console, s_boot_ip.reply, strlen(s_boot_ip.reply), 0) != 0))
+        memset(&s_boot_ip, 0, sizeof(s_boot_ip));
     if (s_func.owner == console && s_func.reply[0] &&
         (console->session != s_func.session ||
          output(console, s_func.reply, strlen(s_func.reply), 0) != 0))
@@ -313,6 +326,36 @@ static void queue_func(console_t *console, const char *name)
     }
 }
 
+static void queue_boot_ip(console_t *console, const char *address)
+{
+    if (!address[0] || strlen(address) >= sizeof(s_boot_ip.address)) {
+        console->reply = "\r\n[bootip] use: set bootip A.B.C.D\r\n";
+    } else if (s_boot_ip.owner) {
+        console->reply = "\r\n[bootip] busy\r\n";
+    } else {
+        strcpy(s_boot_ip.address, address);
+        s_boot_ip.owner = console;
+        s_boot_ip.session = console->session;
+        s_boot_ip.queued = 1U;
+        console->reply = "\r\n[bootip] saving\r\n";
+    }
+}
+
+static void save_boot_ip_task(void *argument)
+{
+    (void)argument;
+    char reply[sizeof(s_boot_ip.reply)];
+    int result = network_config_save_boot_ip(s_boot_ip.address);
+    if (result == 0)
+        (void)snprintf(reply, sizeof(reply), "\r\n[bootip] saved and verified: %s; effective on reset\r\n", s_boot_ip.address);
+    else
+        (void)snprintf(reply, sizeof(reply), "\r\n[bootip] save failed error=%d address=%s\r\n", result, s_boot_ip.address);
+    taskENTER_CRITICAL();
+    strcpy(s_boot_ip.reply, reply);
+    taskEXIT_CRITICAL();
+    vTaskDelete(NULL);
+}
+
 static void finish_command(console_t *console)
 {
     if (console->command_length == 0U && !console->discard_line) return; /* 忽略空行及CRLF的LF。 */
@@ -350,6 +393,9 @@ static void finish_command(console_t *console)
     } else if (!console->discard_line && (strncmp(console->command, "func ", 5U) == 0 ||
                                          strcmp(console->command, "func") == 0)) {
         queue_func(console, console->command_length > 4U ? console->command + 5U : "");
+    } else if (!console->discard_line && (strncmp(console->command, "set bootip ", 11U) == 0 ||
+                                         strcmp(console->command, "set bootip") == 0)) {
+        queue_boot_ip(console, console->command_length > 10U ? console->command + 11U : "");
     } else if (!console->discard_line && strncmp(console->command, "set ", 4U) == 0) {
         queue_debug(console);
     } else if (!console->discard_line && strncmp(console->command, "check ", sizeof("check ") - 1U) == 0) {
@@ -377,7 +423,7 @@ static void finish_command(console_t *console)
     } else if (!console->discard_line && strncmp(console->command, "led ", 4U) == 0) {
         console->reply = apply_led_command(console, console->command);
     } else {
-        console->reply = "\r\n[log] use: log mcu | log rk | status | test status | func <algorithmName> | check <timing|all> | set <timing|freq> <value> | start rk [LPDDR4|LPDDR4X] | end rk [force] | net rk | net mcu | led 0|1|2|all 00|01|10|11|off|pass|fail|normal|hot\r\n";
+        console->reply = "\r\n[log] use: log mcu | log rk | status | test status | func <name> | check <timing|all> | set <timing|freq> <value> | set bootip <ip> | start rk [LPDDR4|LPDDR4X] | end rk [force] | net rk | net mcu | led 0|1|2|all 00|01|10|11|off|pass|fail|normal|hot\r\n";
     }
     /* 确认串排在既有TX尾部；队列满则下一轮重试，期间不加入新日志。
      * 命令洪泛时只保留最新控制回复，实际选择以最后一条有效命令为准。 */
@@ -490,9 +536,11 @@ static void process_input(console_t *console, uint8_t *buffer)
 
 void log_console_process(void)
 {
-    uint8_t buffer[UART_RX_BUF_SIZE];
+    uint8_t buffer[UART_RX_BUF_SIZE];//解析日志的临时缓冲区 1600字节
     if (!s_started) return;
+
     taskENTER_CRITICAL();
+    //0--串口 1--8889 2-8889  seesion是当前consoles的会话号，相同则处理后续命令
     for (unsigned slot = 0U; slot < NET_CONSOLE_CLIENT_COUNT; ++slot) {
         console_t *console = &s_consoles[slot + 1U];
         uint32_t session = net_console_session(slot);
@@ -506,23 +554,35 @@ void log_console_process(void)
         console->rk_line_start = 1U;
         if (session) console->reply = "\r\n[net console] connected; source=mcu; type status or log rk\r\n";
     }
+
     taskEXIT_CRITICAL();
+    //处理控制台内容
     for (unsigned i = 0U; i < CONSOLE_COUNT; ++i) {
         console_t *console = &s_consoles[i];
         taskENTER_CRITICAL();
-        flush_reply(console);
+        flush_reply(console);//发送控制台的回复
         taskEXIT_CRITICAL();
-        process_input(console, buffer);
+        process_input(console, buffer);//处理控制台的输入
         taskENTER_CRITICAL();
-        flush_reply(console);
+        flush_reply(console);//发送控制台的回复
         taskEXIT_CRITICAL();
+    }
+    if (s_boot_ip.queued) {
+        s_boot_ip.queued = 0U;
+        /* 默认任务独占新请求，离开临界区后才分配栈；写完由空闲任务回收。 */
+        if (xTaskCreate(save_boot_ip_task, "bootIp", 768U, NULL, tskIDLE_PRIORITY + 1U, NULL) != pdPASS) {
+            taskENTER_CRITICAL();
+            strcpy(s_boot_ip.reply, "\r\n[bootip] save failed: no task memory\r\n");
+            taskEXIT_CRITICAL();
+        }
     }
     /* 即使所有出口都在看MCU，也继续消费一次RK日志，保持容量识别及DMA排空。 */
     int length = uart_poll_rx(UART_PORT_RK_DEBUG, buffer, sizeof(buffer));
     pwr_ctrl_state_t power = pwr_ctrl_get_state();
     bool powered = power == PWR_CTRL_STATE_WAIT_FIRST_RAIL ||
-                   power == PWR_CTRL_STATE_WAIT_SECOND_RAIL || power == PWR_CTRL_STATE_ON;
-    rk_ddr_capacity_observe(powered, buffer, length);
+                   power == PWR_CTRL_STATE_WAIT_SECOND_RAIL ||
+                   power == PWR_CTRL_STATE_ON;//第一路电源和第二路电源和电源已开启
+    rk_ddr_capacity_observe(powered, buffer, length);//容量捕获入口
     if (length > 0) (void)write_source(LOG_SOURCE_RK, buffer, (size_t)length, LOG_TX_CHUNK_SIZE);
 }
 

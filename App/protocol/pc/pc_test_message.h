@@ -18,12 +18,10 @@ typedef enum {
     PC_TEST_JSON_ERROR_MISSING_FIELD,    /* 缺少协议要求的必填字段。 */
     PC_TEST_JSON_ERROR_FIELD_TYPE,       /* 字段类型错误或数字不是整数。 */
     PC_TEST_JSON_ERROR_INTEGER_RANGE,    /* 整数超出目标C类型范围。 */
-    PC_TEST_JSON_ERROR_FIELDS,           /* 字段重复、未知、缺失或枚举值不支持。 */
+    PC_TEST_JSON_ERROR_FIELDS,           /* 业务字段缺失、重复或枚举值不支持。 */
     PC_TEST_JSON_ERROR_POWER_RANGE,      /* 三轨目标不能用TPS寄存器准确表示。 */
 } pc_test_json_result_t;
 
-/* 必填键各出现一次，且对象内没有其它键。fields由调用方提供，列表内不重复。 */
-int pc_test_has_exact_fields(const cJSON *root, const char *const *fields, size_t count);
 /* 把uint64按十进制JSON数字追加到对象；返回1成功，避免double舍入。 */
 int pc_test_add_uint64(cJSON *object, const char *key, uint64_t value);
 
@@ -94,24 +92,24 @@ pc_test_json_result_t pc_test_start_read_index(const cJSON *root, uint32_t *inde
 
 /**
  * @brief 0103.power与0509共用的四字段校验；不访问硬件、不修改电源状态。
- * @param[in] root 仅含memoryType/vdd1/vdd2/vddq；电压是非空十进制数字串，单位mV。
+ * @param[in] root 须含memoryType/vdd1/vdd2/vddq；电压是非空十进制数字串，单位mV。
  * @param[out] memory_type 借用root中的LPDDR4或LPDDR4X字符串；root释放后失效。
  * @param[out] steps 三项内部有符号档位，分别为(目标mV-该类型标称mV)/(10/5/5mV)。
  * @param[out] target_mv 三项绝对目标，依次为VDD1/VDD2/VDDQ，单位mV。
  * @return PC_TEST_JSON_OK成功；字段、格式、越界或不能精确编码时返回错误。
- * @note 输出均须非NULL，失败全部保持原值。拒绝旧Steps键、数值型电压、符号、
+ * @note 输出均须非NULL，失败全部保持原值。旧Steps键不作为电压。拒绝数值型电压、符号、
  *       空白、小数、指数和单位，不做取整；"0"不是保持现状，而是越界电压。
- *       完整PC正文先经pc_json_parse_object拒绝内嵌NUL；可编码不代表DDR安全。
+ *       选取的字符串字段在请求入口拒绝内嵌NUL；可编码不代表DDR安全。
  */
 pc_test_json_result_t pc_power_parse(const cJSON *root, const char **memory_type,
                                       int16_t steps[3], uint16_t target_mv[3]);
 
 /**
  * @brief 校验START_TEST七个必填字段及可选timeoutMs，不操作硬件。
- * @param[in] root 非NULL JSON对象；网络正文须先经pc_json_parse_object拒绝内嵌NUL。
+ * @param[in] root 非NULL JSON对象；请求入口已校验所选字符串并拒绝内嵌NUL。
  * @param[out] view 非NULL输出视图，失败不修改。
  * @return PC_TEST_JSON_OK成功；其他值区分参数、缺字段、类型及整数范围错误。
- * @note 拒绝重复、缺失、额外字段，数字必须有限且可无损转换，reboot必须为布尔。
+ * @note 必填键须出现一次，其余扩展字段忽略。数字必须有限且可无损转换，reboot必须为布尔。
  *       power和bootMode同时为null且reboot=false时，输出external_ready=1，
  *       memory_type/boot_mode为NULL且目标电压为0；0不表示要求输出0V。
  *       timeoutMs省略或为0表示不限制结果等待，非零整数范围为1..86400000毫秒。
@@ -120,14 +118,14 @@ pc_test_json_result_t pc_power_parse(const cJSON *root, const char **memory_type
  *       algorithmName只校验字符串类型，具体算法支持情况由命令表决定。
  *       TimingParameters必须为对象，默认时序传{}；也可只含已定义字段中的几项，值须为
  *       字符串，空字符串仍保留且不下发该项。Freq为int64，其余15项为uint32十进制整数。
- *       只检查格式和编码位宽，不判断DDR适用范围；旧tRC/ODT/tRAS/tRFC/BurstLength拒绝。
- *       CASReadLatency与CASWriteLatency分别表示读、写延迟，可单独提供；不接受CASLatency。
+ *       只检查格式和编码位宽，不判断DDR适用范围；未定义的时序键跳过。
+ *       CASReadLatency与CASWriteLatency分别表示读、写延迟，可单独提供。
  */
 pc_test_json_result_t pc_test_start_parse(const cJSON *root,
                                           pc_test_start_view_t *view);
 
 /** 010A专用解析：严格匹配slt/memtest86，index字段必填但忽略值，power/bootMode非null。
- * 复用三轨字符串mV、Boot与reboot校验；不接受timeoutMs，不检查RK软件状态。
+ * 复用三轨字符串mV、Boot与reboot校验；忽略timeoutMs，不检查RK软件状态。
  * TimingParameters必须为对象，默认时序传{}；省略或显式填null均拒绝。
  * view仍借用root，algorithm_index置0但不得在线上回填0（SLT必须回null）。
  */

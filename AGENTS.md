@@ -2,18 +2,18 @@
 
 FUNC0103、PARA0108、SLT010A均必须携带TimingParameters对象；默认时序传{}，缺失或null回invalidArgument。16个子字段可部分提供字符串：CASReadLatency/CASWriteLatency/Freq/tREFI/tWR/tRTP/tRCD/tRP/tRASmin/tRASmax/tWTR/tRFCmin/tFAW/tCCD/tRRD/BL。Freq为int64，其余为u32十进制整数；PC判定取值及适用性，MCU只检查格式/位宽并原值编码。空串/省略不下发普通时序，Freq缺省回复-1；不继承上一请求。Freq变化走既有冷启动并在0x35查询中回复，普通时序在SPL就绪后无应答逐项发送，再下发算法；发送完成不代表生效。见[接入记录](../test/doc/rk_timing_frequency_20261105.md)。旧请求补字段后必须重算Length。
 
-`Core/Inc/board_rk_config.h` 集中配置两个开关。默认 `B1_RK_TIMING_ENABLE=0` 跳过 FUNC/PARA/SLT 的 15 项普通设置，`B1_RK_FREQ_ENABLE=1` 在 RK 查询 0x35 时回复本轮 Freq。Freq 关闭时有效频率为 -1，外部已启动模式允许携带非负 Freq。PC JSON 仍完整校验，日志 RK CONFIG 显示两个开关。比较 RK 默认寄存器值须冷启动。[开关说明](docs/rk_timing_switches_20261117.md)
+`Core/Inc/board_rk_config.h` 集中配置两个开关。默认 `B1_RK_TIMING_ENABLE=0` 跳过 FUNC/PARA/SLT 的 15 项普通设置，`B1_RK_FREQ_ENABLE=1` 在 RK 查询 0x35 时回复本轮 Freq。Freq 关闭时有效频率为 -1，外部已启动模式允许携带非负 Freq。已提供的已知时序字段仍按参数格式校验，日志 RK CONFIG 显示两个开关。比较 RK 默认寄存器值须冷启动。[开关说明](docs/rk_timing_switches_20261117.md)
 
 ## RK协议替换约束（2026-09-23）
 
-- B1的0104严格接收`{}`，停止当前FUNC/PARA/SLT及未完成的启动/电源操作，保留同连接0106。不发取消TLV、不等EDK RELEASE，沿现有下电顺序，真实OFF、串口115200恢复和RK任务清理队列后才回0006 completed；清理失败回failed并保留占用，可再次0104重试。断线仍清理，不向新连接交付旧应答。完成不代表PASS或报告上传成功；见`docs/test_stop_20261116.md`。
+- B1 的 0104 无必填字段，停止当前FUNC/PARA/SLT及未完成的启动/电源操作，保留同连接0106。不发取消TLV、不等EDK RELEASE，沿现有下电顺序，真实OFF、串口115200恢复和RK任务清理队列后才回0006 completed；清理失败回failed并保留占用，可再次0104重试。断线仍清理，不向新连接交付旧应答。完成不代表PASS或报告上传成功；见`docs/test_stop_20261116.md`。
 
 - 用户指定RK工程师的`D:/pro/tlv_proto`为基线；与V2共享`frame/state_machine/rk_link/rk_task`，保留B1的UART4/USART2、DMA、OFF门禁和任务存活监测，不引入V2板级GPIO。
 - Type/Length/Seq大端、Value整数和CRC小端；HCRC覆盖前3字节，FCRC覆盖Seq＋TLV。普通心跳Length=0、零TLV、16字节；接收兼容0x0000空Value。非空Length为4..1024，1..3非法。
 - RK运行期上行填最近收到的MCU Seq；MCU只按本次命令至最新成功入UART队列Seq过滤，允许滞后/重复，完整结果还须匹配单在途算法。旧结果被重标当前窗口Seq且同算法时无法区分。启动频率0x35独立回复5001+801C/int64；上电过渡仅开放此查询，普通时序在SPL就绪后发送5000+701B/u32，不等设置ACK，见`../test/doc/rk_timing_frequency_20261105.md`。
 - 进度严格为5001算法＋3016进度，0..100仅参考。最终为单个3/5/7 TLV包：5001/1017/9002各一次，0～2组相邻9001+3001明细。按2026-11-16确认：1017=1时须有明细，已列颗粒全部FAIL，地址含0均原样保留；1017=0允许无明细或全零地址明细，非零地址仍拒绝。die仅0/1且唯一（含PASS明细）。整包、Seq和算法通过才一次交付；旧四详情/独立FAIL不再汇总，错误包保持busy，无重发。见`../test/doc/rk_protocol_review_20261105.md`。
 - `rkRequestQueue/rkResponseQueue`各8槽，只允许单个在途测试；无500ms自动重传。最终结果超时后暂停后续发送，直到匹配迟到结果或B1断电；队列满不丢完成结果。
-- 1..20为参考文档定义的无参数功能测试，17=MATS；PARA的21..36按idd_0等名称统一发送101A进入/退出；进入TC后等5ms、逐点采集5s，退出TC后报0109。两颗默认PASS/resultDesc=null；共用FUNC的18测量字段，判限待定。0103/0108允许操作者已确认RK测试程序就绪、MCU电源状态为ON的外部启动路径：power/bootMode均null、reboot=false。完整启动另接正式电源编排，缺配置/RK确认仍拒绝；不移植V2模拟旁路。外部路径见`docs/real_test_sync_20260929.md`，完整编排见`../test/doc/power_sequence_20261012.md`。
+- FUNC 按名称查询无参数命令；`mats` 暂用 RK 优化版 `0x91`，其余 FUNC 沿用原编号；PARA的21..36按idd_0等名称统一发送101A进入/退出；进入TC后等5ms、逐点采集5s，退出TC后报0109。两颗默认PASS/resultDesc=null；共用FUNC的18测量字段，判限待定。0103/0108允许操作者已确认RK测试程序就绪、MCU电源状态为ON的外部启动路径：power/bootMode均null、reboot=false。完整启动另接正式电源编排，缺配置/RK确认仍拒绝；不移植V2模拟旁路。外部路径见`docs/real_test_sync_20260929.md`，完整编排见`../test/doc/power_sequence_20261012.md`。
 - MCU→RK心跳周期为1000ms（1秒），由同一RK任务推进；B1非ON时不发送，发送失败或错过周期不补发。当前RK收帧后空闲回零TLV心跳、在途回进度，最终结果可主动发送；MCU不再对RK应答回心跳。PC心跳仍为请求/应答，不受此周期控制。
 - PC 0105顶层siteId标识B1，measurementData是共享统计；testResults固定两项mirrorIndex=0/1，FAIL帧全部明细按die匹配，未列者PASS。testStatus为0=FAIL/1=PASS；PASS地址null，FAIL保留0x加16位十六进制地址，包括全零地址，真实errorType为空。physicalAddr保留空串，B1始终真实、禁止MATS假FAIL。
 - RK字节间超时与V2统一为100ms；仅丢弃超时半帧，不改变算法等待或Seq窗口。B1构建拒绝ENABLE_V2_MATS_FAIL_TEST、电源模拟及旧网关联调开关。
@@ -34,10 +34,10 @@ FUNC0103、PARA0108、SLT010A均必须携带TimingParameters对象；默认时�
 ## 精简Boot＋单App下载（2026-10-28）
 
 - Boot=0x08000000/128KiB，App=0x08020000/1920KiB；合并ELF/BIN一次SWD下载，无OTA、双槽、回滚、30秒确认。0901～0903仍保留编号并回notSupported。
-- B1 的 Ctrl+Shift+B 只编译并校验完整 Boot＋App，输出 `build/standalone/Debug/b1.elf` 和 `b1.bin`。上电调试地址集中在 `Core/Inc/board_network_config.h` 的完整 `B1_TEST_IP` 宏中。需要下载时单独选择 VS Code 烧录任务或 `tools/dev.ps1 flash -ConfirmIdle YES`，脚本备份内部Flash、下载、回读并复位。B1禁止V2模拟/假FAIL。
+- B1 的 Ctrl+Shift+B 只编译并校验完整 Boot＋App，输出 `build/standalone/Debug/b1.elf` 和 `b1.bin`。上电调试地址优先取 W25 的专用启动 IP 记录，缺省取 `Core/Inc/board_network_config.h` 的 `B1_TEST_IP`。需要下载时单独选择 VS Code 烧录任务或 `tools/dev.ps1 flash -ConfirmIdle YES`，脚本备份内部Flash、下载、回读并复位。B1禁止V2模拟/假FAIL。
 - SWD Normal/SWrst/950kHz适配四线J5：1=GND、2=SWCLK、3=SWDIO、4=3V3_MCU参考，无NRST，板卡自行供电。下载先停止RK/温控并断开PC。Boot及App均保留RAM初始化前关PC6/PC7/PG11；不修改Option Bytes，不全擦。
-- W25装配按目标板分别确认：当前验板目标未焊MCU W25Q256，`Core/Inc/board_storage_config.h`默认`BOARD_W25_PRESENT=0`，Boot和App跳过器件，0102使用宏定义信息。已装器件板须改1并重编、下载完整Boot＋App，恢复Boot检查/准备FRU、App只读；启用器件时初始化或FRU失败会停在Boot，不进入App。具体镜像及验收状态见同级test的任务清单，不能按IP推断是否装W25。
-- 已装W25时，Boot初始化/迁移FRU并回读，App只读；有效记录不重复擦写，未知有效格式不覆盖。固件版本、旧MCU包/启动日志及RK两块8MiB预留区不访问。无OTA安装器，不把外部固件烧入内部Flash。
+- 当前 B1 目标板均已装 W25，默认 `BOARD_W25_PRESENT=1`。Boot 维护 FRU，App 读取 FRU，启动 IP 和三轨电压补偿档位分别持久化。旧的无器件首板须显式选 0；启用器件时初始化或FRU失败会停在Boot，不进入App。具体镜像及验收状态见同级test的任务清单，不能按IP推断是否装W25。
+- 已装W25时，Boot初始化/迁移FRU并回读，App只读FRU；有效记录不重复擦写，未知有效格式不覆盖。固件版本、旧MCU包/启动日志及RK两块8MiB预留区不访问。无OTA安装器，不把外部固件烧入内部Flash。
 - 各版本的构建、安装与实板验收分别记录在`../test/doc/driver_tasks.md`；操作和限制见`../test/doc/direct_flash.md`及`../test/doc/minimal_boot_20261028.md`，已安装不代表全部硬件验收通过。
 
 ## 板级约束
@@ -118,13 +118,12 @@ FUNC0103、PARA0108、SLT010A均必须携带TimingParameters对象；默认时�
   UINT32_MAX wraps to 0. Request/RK Seq never enters an MCU send header.
 - 测试仪查询0101/0102及空对象心跳已接入。0103/0108必须携带算法大类/名称/index、
   power、reboot及bootMode。外部就绪模式严格使用null/false/null；通过RK命令表
-  按类别查找FUNC 1..20或PARA 21..36，不猜未知名称。FUNC领取完整3/5/7 TLV结果并发送0105，包含testTimeMs、
+  按类别查找 FUNC 或 PARA 命令，不猜未知名称。FUNC领取完整3/5/7 TLV结果并发送0105，包含testTimeMs、
   首错地址及实际采样的18项均值/峰值/最小值；无有效样本报null，不造假零值。
   真正投递算法前重开统计，不计冷启动等待；结果领取后冻结，0601只读查询不因算法在途返回busy。
-  断线不撤销算法，新连接不领取旧0105/0109。电流快速独立采集，AD保留约240ms三轨高精度扫描；非JEDEC同步IDD窗口。正式0108通过rk_idd绑定UART硬件TC与新采样事件：实际发完进入帧后等5ms、逐点保存5s电流、冻结后发退出；退出TC后报0109。80KiB缓冲位于AXI，不占RTOS堆。0109两颗默认PASS/resultDesc=null，18项电压/电流统计沿用FUNC格式，testTimeMs为0108受理到组包耗时；判限未接，见同级test/doc/idd_session_prepare_20261105.md。7018寄存器地址u32LE仍仅编解码准备。
+  单上位机的 FUNC/PARA 整轮可跨 8888 重连接续。未获完整 TCP 确认的 0105/0109 保留在 RAM，新连接按其 Seq 自动补发，PC 无需另发应答。电流快速独立采集，AD保留约240ms三轨高精度扫描；非JEDEC同步IDD窗口。正式0108通过rk_idd绑定UART硬件TC与新采样事件：实际发完进入帧后等5ms、逐点保存5s电流、冻结后发退出；退出TC后报0109。80KiB缓冲位于AXI，不占RTOS堆。0109两颗默认PASS/resultDesc=null，18项电压/电流统计沿用FUNC格式，testTimeMs为0108受理到组包耗时；判限未接，见同级test/doc/idd_session_prepare_20261105.md。7018寄存器地址u32LE仍仅编解码准备。
   统计内部保留µA，上报mA允许小数；缓存不重复计数，见同级test/doc/sampling_schedule_20261026.md。
-- PC heartbeat is frozen as client request 0x0002 with `{}` and server response
-  0x0001 with `{}` using the MCU connection-local send Seq.
+- B1 的 8888 无参命令收齐帧后跳过正文；有参命令只解析对应层级的已用字段，扩展值仅扫描边界。心跳 0x0002 无必填项，回复 0x0001 和 `{}`，使用 MCU 连接内的发送 Seq。
 - The local business now includes 0x0501/0x0502 power requests, 0x0503/0x0504
   state, 0x0505 reset gate, 0x0506/0x0507/0x0508 Boot configuration/query,
   0x0509 memory-type/voltage and 0x0601/0x0602 cached monitoring.
@@ -168,7 +167,7 @@ FUNC0103、PARA0108、SLT010A均必须携带TimingParameters对象；默认时�
   connection/heartbeat toggles. Exclude the old TLV GPIO reboot dispatcher.
 - See docs/integration_20260831.md for migrated scope and remaining acceptance.
 - PB3/PB4/PB5为GPIO输入、GPIO_NOPULL；B1各有4.7kΩ上拉，B2贴0Ω接地为0、不贴为1，不允许MCU输出高。`board_slot_code()`返回PB5:PB4:PB3的0..7码，加1为siteId；111有效，独立的SLOT_ONLINE#才是B2在位检测。每次0004重新读取槽位，实际八槽贴装/片选仍待验收。
-- B2通过0004通知testerId=1～21，B1从`Core/Inc/board_network_config.h`的`B1_PRODUCTION_SUBNET`取产线网段（默认`192.168.210.0/24`，宏内填`192.168.210.0`），末段为`10*testerId+siteId`，PC结果siteId使用同一槽位字符串。不同编号/槽位动态切换，但已有PC连接或测试/电源在途则整包busy；同IP不重配。掩码255.255.255.0、网关0.0.0.0，RAM保存、不写FRU。首次配置前使用 `B1_TEST_IP` 的本地地址，正式多板上线仍须处理默认IP冲突隔离。见`../test/doc/b2_spi_integration_20261020.md`；本轮仅离线/构建通过，未实板验收。
+- B2通过0004通知testerId=1～21，B1从`Core/Inc/board_network_config.h`的`B1_PRODUCTION_SUBNET`取产线网段（默认`192.168.210.0/24`，宏内填`192.168.210.0`），末段为`10*testerId+siteId`，PC结果siteId使用同一槽位字符串。不同编号/槽位动态切换，但已有PC连接或测试/电源在途则整包busy；同IP不重配。掩码255.255.255.0、网关0.0.0.0，RAM保存、不写FRU。首次配置前使用已保存的启动 IP，缺省取 `B1_TEST_IP`，正式多板上线仍须处理默认IP冲突隔离。见`../test/doc/b2_spi_integration_20261020.md`；本轮仅离线/构建通过，未实板验收。
 - Build with `.\tools\dev.ps1 build`; run `.\tools\dev.ps1 check` before commit.
 
 ## TCP单客户端连接准入

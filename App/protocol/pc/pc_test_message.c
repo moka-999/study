@@ -43,28 +43,30 @@ static pc_test_json_result_t read_required_u32(const cJSON *root,
     return PC_TEST_JSON_OK;
 }
 
-pc_test_json_result_t pc_test_start_read_index(const cJSON *root, uint32_t *index)
+static size_t field_count(const cJSON *root, const char *name)
 {
     size_t count = 0U;
-    if (!root || !index || !cJSON_IsObject(root))
-        return PC_TEST_JSON_ERROR_ARGUMENT;
     for (const cJSON *item = root->child; item; item = item->next) {
-        if (item->string && strcmp(item->string, "algorithmIndex") == 0) count++;
+        if (item->string && strcmp(item->string, name) == 0) ++count;
     }
+    return count;
+}
+
+pc_test_json_result_t pc_test_start_read_index(const cJSON *root, uint32_t *index)
+{
+    if (!index || !cJSON_IsObject(root)) return PC_TEST_JSON_ERROR_ARGUMENT;
+    size_t count = field_count(root, "algorithmIndex");
     if (count == 0U) return PC_TEST_JSON_ERROR_MISSING_FIELD;
     if (count != 1U) return PC_TEST_JSON_ERROR_FIELDS;
     return read_required_u32(root, "algorithmIndex", index);
 }
 
-/* 总数相同且每个必填键都出现一次，才允许继续取值；重复键不能隐式取第一项。 */
-int pc_test_has_exact_fields(const cJSON *root, const char *const *fields, size_t count)
+/* 每个必填键均出现一次时返回1；扩展字段忽略。 */
+static int has_required_fields(const cJSON *root, const char *const *fields, size_t count)
 {
-    size_t actual = 0U;
     if (!cJSON_IsObject(root)) return 0;
-    for (const cJSON *item = root->child; item; item = item->next) actual++;
-    if (actual != count) return 0;
     for (size_t i = 0U; i < count; i++) {
-        if (!cJSON_GetObjectItemCaseSensitive(root, fields[i])) return 0;
+        if (field_count(root, fields[i]) != 1U) return 0;
     }
     return 1;
 }
@@ -74,7 +76,7 @@ pc_test_json_result_t pc_site_config_parse(const cJSON *root, pc_site_config_t *
     static const char *const fields[] = {"testerId", "siteId", "siteEnabled", "dutEnabled"};
     static const char *const group_fields[] = {"mirrorIndex", "dut"};
     uint32_t tester, site;
-    if (!config || !pc_test_has_exact_fields(root, fields, sizeof(fields) / sizeof(fields[0])))
+    if (!config || !has_required_fields(root, fields, sizeof(fields) / sizeof(fields[0])))
         return PC_TEST_JSON_ERROR_FIELDS;
     const cJSON *enabled = cJSON_GetObjectItemCaseSensitive(root, "siteEnabled");
     if (!cJSON_IsBool(enabled) || read_required_u32(root, "testerId", &tester) != PC_TEST_JSON_OK ||
@@ -92,7 +94,7 @@ pc_test_json_result_t pc_site_config_parse(const cJSON *root, pc_site_config_t *
         const cJSON *group;
         cJSON_ArrayForEach(group, groups) {
             uint32_t mirror;
-            if (!pc_test_has_exact_fields(group, group_fields, sizeof(group_fields) / sizeof(group_fields[0])) ||
+            if (!has_required_fields(group, group_fields, sizeof(group_fields) / sizeof(group_fields[0])) ||
                 read_required_u32(group, "mirrorIndex", &mirror) != PC_TEST_JSON_OK ||
                 mirror >= PC_SITE_MIRROR_COUNT || (seen & (1U << mirror)))
                 return PC_TEST_JSON_ERROR_FIELDS;
@@ -145,7 +147,7 @@ pc_test_json_result_t pc_power_parse(const cJSON *root, const char **memory_type
     static const uint16_t step_mv[] = {DDR_VDD1_STEP_MV, DDR_VDDX_STEP_MV, DDR_VDDX_STEP_MV};
     if (!root || !memory_type || !steps || !target_mv)
         return PC_TEST_JSON_ERROR_ARGUMENT;
-    if (!pc_test_has_exact_fields(root, fields, sizeof(fields) / sizeof(fields[0])))
+    if (!has_required_fields(root, fields, sizeof(fields) / sizeof(fields[0])))
         return PC_TEST_JSON_ERROR_FIELDS;
     const char *name = read_name(root, "memoryType", types, sizeof(types) / sizeof(types[0]));
     if (!name) return PC_TEST_JSON_ERROR_FIELDS;
@@ -169,22 +171,6 @@ pc_test_json_result_t pc_power_parse(const cJSON *root, const char **memory_type
     memcpy(target_mv, candidate_mv, sizeof(candidate_mv));
     *memory_type = name;
     return PC_TEST_JSON_OK;
-}
-
-/* 业务映射按RK设置命令排序；Freq单独走启动查询，不能插入此设置序列。 */
-static const char *const s_timing_fields[] = {
-    "CASWriteLatency", "CASReadLatency", "tREFI", "tWR", "tRTP", "tRCD", "tRP",
-    "tRASmin", "tRASmax", "tWTR", "tRFCmin", "tFAW", "tCCD", "tRRD", "BL", "Freq"
-};
-
-int pc_timing_field_index(const char *name)
-{
-    if (name) {
-        for (size_t i = 0U; i < sizeof(s_timing_fields) / sizeof(s_timing_fields[0]); ++i) {
-            if (strcmp(name, s_timing_fields[i]) == 0) return (int)i;
-        }
-    }
-    return -1;
 }
 
 uint16_t pc_timing_command(unsigned index)
@@ -219,8 +205,8 @@ static pc_test_json_result_t parse_timing_parameters(const cJSON *timing, pc_tim
     uint32_t seen = 0U;
     for (const cJSON *item = timing->child; item; item = item->next) {
         int field = pc_timing_field_index(item->string);
-        if (field < 0 || (seen & (1U << field)))
-            return PC_TEST_JSON_ERROR_FIELDS;
+        if (field < 0) continue;
+        if (seen & (1U << field)) return PC_TEST_JSON_ERROR_FIELDS;
         if (!cJSON_IsString(item) || !item->valuestring) return PC_TEST_JSON_ERROR_FIELD_TYPE;
         seen |= 1U << field;
         if (!item->valuestring[0]) continue;
@@ -250,12 +236,11 @@ static pc_test_json_result_t parse_start(const cJSON *root,
     if (!root || !view || !cJSON_IsObject(root)) {
         return PC_TEST_JSON_ERROR_ARGUMENT;
     }
-    const cJSON *timeout = cJSON_GetObjectItemCaseSensitive(root, "timeoutMs");
+    const cJSON *timeout = slt ? NULL : cJSON_GetObjectItemCaseSensitive(root, "timeoutMs");
     const cJSON *timing = cJSON_GetObjectItemCaseSensitive(root, "TimingParameters");
-    if (slt && timeout) return PC_TEST_JSON_ERROR_FIELDS;
-    size_t field_count = 7U;
-    if (timeout) fields[field_count++] = "timeoutMs";
-    if (!pc_test_has_exact_fields(root, fields, field_count))
+    size_t required = 7U;
+    if (timeout) fields[required++] = "timeoutMs";
+    if (!has_required_fields(root, fields, required))
         return PC_TEST_JSON_ERROR_FIELDS;
 
     const cJSON *name = cJSON_GetObjectItemCaseSensitive(root, "algorithmName");
@@ -322,14 +307,14 @@ pc_test_json_result_t pc_round_end_parse(const cJSON *root, uint8_t mirror_count
     static const char *const chip_fields[] = {"physicalAddr", "mirrorIndex"};
     if (!failed_mask || mirror_count == 0U || mirror_count > 32U)
         return PC_TEST_JSON_ERROR_ARGUMENT;
-    if (!pc_test_has_exact_fields(root, fields, 1U)) return PC_TEST_JSON_ERROR_FIELDS;
+    if (!has_required_fields(root, fields, 1U)) return PC_TEST_JSON_ERROR_FIELDS;
     const cJSON *chips = cJSON_GetObjectItemCaseSensitive(root, "failChips");
     if (!cJSON_IsArray(chips)) return PC_TEST_JSON_ERROR_FIELD_TYPE;
     uint32_t mask = 0U;
     const cJSON *chip;
     cJSON_ArrayForEach(chip, chips) {
         uint32_t mirror;
-        if (!pc_test_has_exact_fields(chip, chip_fields, 2U) ||
+        if (!has_required_fields(chip, chip_fields, 2U) ||
             read_required_u32(chip, "mirrorIndex", &mirror) != PC_TEST_JSON_OK ||
             mirror >= mirror_count ||
             !cJSON_IsString(cJSON_GetObjectItemCaseSensitive(chip, "physicalAddr")))

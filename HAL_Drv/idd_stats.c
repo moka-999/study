@@ -41,7 +41,7 @@ void idd_stats_finish(idd_stats_t *stats)
     }
 }
 
-static void metric_add(idd_metric_stats_t *metric, int64_t value, int valid)
+void idd_metric_add(idd_metric_stats_t *metric, int64_t value, int valid)
 {
     if (!valid) {
         ++metric->failed_count;
@@ -93,12 +93,12 @@ int idd_stats_feed_groups(idd_stats_t *stats, uint32_t begin_ms, uint32_t end_ms
         if ((fresh & MEMORY_MONITOR_VALID_VOLTAGE) != 0U) {
             int valid = sample->valid_mask & MEMORY_MONITOR_VALID_VOLTAGE;
             /* 无效数组可能尚未填写，连函数实参求值也不读取它们。 */
-            metric_add(&stats->voltage[i], valid ? sample->voltage_mv[i] : 0, valid);
+            idd_metric_add(&stats->voltage[i], valid ? sample->voltage_mv[i] : 0, valid);
         }
         if ((fresh & MEMORY_MONITOR_VALID_IDD) != 0U) {
             int valid = (sample->valid_mask & MEMORY_MONITOR_VALID_IDD) != 0U &&
                         sample->idd[i].current_ua <= UINT32_MAX;
-            metric_add(&stats->current[i], valid ? (int64_t)sample->idd[i].current_ua : 0, valid);
+            idd_metric_add(&stats->current[i], valid ? (int64_t)sample->idd[i].current_ua : 0, valid);
         }
     }
     return 1;

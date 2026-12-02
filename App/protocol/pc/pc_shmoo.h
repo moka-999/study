@@ -9,7 +9,7 @@
 enum { PC_SHMOO_MIN_AXES = 2, PC_SHMOO_MAX_AXES = 3 };
 
 typedef struct {
-    uint64_t min, max, step, current;
+    uint64_t min, max, step, current; /* Y以频点表索引递增，X/Z直接保存设定值。 */
     uint8_t field; /* 三个电源轨之后为PC时序字段表序号，最后一项是Freq。 */
 } pc_shmoo_axis_t;
 
@@ -23,6 +23,9 @@ typedef struct {
 /* 解析010E完整正文，检查当前固件支持的轴、TPS范围和原生步进；
  * 成功返回NULL并定位第一个点，失败返回0006错误名且plan保持原值。 */
 const char *pc_shmoo_parse(const cJSON *root, pc_shmoo_plan_t *plan);
+
+/* 返回实际坐标值，用于下发、上报及调试显示。Y为MHz，-1表示默认启动频率。 */
+int64_t pc_shmoo_axis_value(const pc_shmoo_axis_t *axis);
 
 /* 在调用方提供的基准电源和时序上覆盖当前点，不访问板级硬件。 */
 void pc_shmoo_apply(const pc_shmoo_plan_t *plan, pc_power_target_t *target,

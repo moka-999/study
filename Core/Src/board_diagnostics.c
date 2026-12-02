@@ -1,5 +1,6 @@
 #include "board_diagnostics.h"
 #include "board_adc_config.h"
+#include "network_config.h"
 #include "board_watchdog_config.h"
 #include "log_console.h"
 #include "net_console.h"
@@ -172,6 +173,11 @@ static void build_report(uint32_t now)
     report_append("[net] IP=%u.%u.%u.%u up=%u link=%u MAC=%02X:%02X:%02X:%02X:%02X:%02X\r\n",
                   ip[0], ip[1], ip[2], ip[3], up, link,
                   mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    uint8_t boot_ip[4];
+    int boot_ip_status = network_config_get_boot_ip(boot_ip);
+    report_append("[net] bootIp=%u.%u.%u.%u activeIp=%u.%u.%u.%u source=%s storage=%d\r\n",
+                  boot_ip[0], boot_ip[1], boot_ip[2], boot_ip[3], ip[0], ip[1], ip[2], ip[3],
+                  boot_ip_status == 0 ? "W25" : "firmware", boot_ip_status);
     report_append("[power] state=%s PC6=%u PC7=%u (outputs, not measured rails)\r\n",
                   power_name(pwr_ctrl_get_state()),
                   (outputs & B1_PWR_4V0_EN_PIN) != 0U,
@@ -213,9 +219,17 @@ static void build_report(uint32_t now)
                   (unsigned long)cal->filter, (unsigned long)cal->error_enable,
                   cal->status, (unsigned long)cal->error);
     if (monitor_get_latest(&snapshot)) {
+        report_append("[AD gain 1/2/Q] %s %s %s confirmed=0x%02X saved=0x%02X storage=%d\r\n",
+                      (snapshot.cal_gain_mask & 1U) ? "1.010" : "1.000",
+                      (snapshot.cal_gain_mask & 2U) ? "1.010" : "1.000",
+                      (snapshot.cal_gain_mask & 4U) ? "1.010" : "1.000",
+                      snapshot.cal_valid_mask, snapshot.cal_saved_mask, snapshot.cal_storage_status);
         report_append("[sample] ageMs=%lu valid=0x%02X (V=1 I=2 TPS=4)\r\n",
                       (unsigned long)(HAL_GetTick() - snapshot.timestamp_ms), snapshot.memory.valid_mask);
         if ((snapshot.memory.valid_mask & MEMORY_MONITOR_VALID_VOLTAGE) != 0U) {
+            report_append("[AD raw 1/2/Q mV] %ld %ld %ld\r\n",
+                          (long)snapshot.raw_voltage_mv[0], (long)snapshot.raw_voltage_mv[1],
+                          (long)snapshot.raw_voltage_mv[2]);
             report_append("[VDD1/2/Q mV] %ld %ld %ld\r\n",
                           (long)snapshot.memory.voltage_mv[0], (long)snapshot.memory.voltage_mv[1],
                           (long)snapshot.memory.voltage_mv[2]);

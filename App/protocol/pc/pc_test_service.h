@@ -37,7 +37,7 @@ const char *pc_test_service_start_console_func(const char *name);
 /* 010C关站结束当前整轮；加入在途0104或发起同一停机流程，结算时通知站点服务。 */
 void pc_test_service_stop_site(void);
 
-/** 0106只建立当前连接的整轮；已有整轮/测试/维护操作时拒绝。
+/** 0106建立上位机的整轮；普通FUNC/PARA在8888重连后接续。已有整轮/测试/维护操作时拒绝。
  * 清除上轮结果。仅在线B2明确为高温的DDR镜像闪烁，eMCP灯灭。
  */
 pc_dispatch_result_t pc_test_round_begin(uint32_t sequence, pc_dispatch_response_t *response);
@@ -67,21 +67,21 @@ pc_dispatch_result_t pc_test_slt_start(const pc_test_start_view_t *start,
 /* 非阻塞领取异步响应；1=有完整PDU，0=无响应或RK结果等待组包重试。
  * RK结果只保留一份，组包失败不重发算法、不解除busy、不主动断线；准备阶段
  * 的其他致命错误仍可返回-1。返回1只代表组包成功，不保证TCP已交付PC。
- * response=NULL仅用于无连接时回收旧测试结果；不丢弃当前连接的待组包结果。
+ * response=NULL用于后台推进；断线后的普通FUNC/PARA仍冻结测量、耗时，供重连组包。
  */
 int pc_test_service_poll(uint32_t sequence, pc_dispatch_response_t *response);
 
 /* TCP任务确认完整010D已入本连接发送缓冲；之后才允许执行首项算法。 */
 void pc_test_chip_info_sent(void);
 
-/* 断线结束整轮且不向新连接交付旧结果；SLT仍等RELEASE后自动完成物理收尾。 */
+/* 断线保留普通整轮及FUNC/PARA结果；SLT、独立Shmoo和停止应答仍按原连接收尾。 */
 void pc_test_service_disconnected(void);
 /* 1=准备电源、执行中、结果待组包或超时后状态未知；0=无本服务在途请求。 */
 int pc_test_service_busy(void);
 /* 唯一TCP任务调用。写入以CRLF结尾的只读测试快照，建议提供256字节。 */
 void pc_test_format_status(char *out, size_t capacity);
 
-/** 读取最近一次已受理FUNC/PARA/SLT的时序对象，只供TCP任务本地诊断。
+/** 读取最近一次已受理FUNC/PARA/SLT的已识别时序字段，只供TCP任务本地诊断。
  * 返回只读借用指针：NULL=尚未保存或该请求未提供/null；{}与空字符串原样保留。
  * 不包含硬件生效状态，不写W25、不生成新响应字段、不合并上一请求的参数。
  * 下一次成功受理开始请求会替换并释放旧对象；拒绝、结果结束或断线不覆盖副本。

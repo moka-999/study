@@ -2,6 +2,7 @@
 #include "handoff_mcu.h"
 
 #include "pc_command.h"
+#include "pc_request_schema.h"
 #include "pc_test_message.h"
 #include "pc_tester_info.h"
 #include "monitor_task.h"
@@ -42,6 +43,9 @@
 static uint16_t s_power_command;
 static pc_power_action_t s_power_action;
 static uint8_t s_power_owner_connected;
+/* 8888 只有一个业务任务。保存一份已组好的 FUNC/PARA 结果，直至对端 TCP 确认整帧。 */
+static pc_dispatch_response_t s_retained_result;
+static uint8_t s_replay_result;
 #if defined(B1_RK_UART)
 static log_console_power_request_t s_console_power;
 static int64_t s_next_manual_frequency = -1; /* 控制台暂存，只有受理start rk才消费。 */
@@ -129,6 +133,21 @@ static pc_dispatch_result_t build_command_failure(
                                             error_code, NULL, response);
 }
 
+/* 拒绝请求时仅 FUNC/PARA 需要回显唯一有效的算法编号，不解析其余配置。 */
+static pc_dispatch_result_t reject_request(const pc_protocol_frame_t *request,
+    uint32_t sequence, const char *error, pc_dispatch_response_t *response)
+{
+    if (request->command_id != PC_COMMAND_START_TEST && request->command_id != PC_COMMAND_PARA_START)
+        return build_command_failure(request, sequence, error, response);
+
+    cJSON *fields = NULL;
+    uint32_t index;
+    int has_index = pc_request_read_fields(request->json, request->json_length, pc_index_only, &fields) == PC_JSON_OK &&
+                    pc_test_start_read_index(fields, &index) == PC_TEST_JSON_OK;
+    cJSON_Delete(fields);
+    return build_command_failure_with_index(request, sequence, error, has_index ? &index : NULL, response);
+}
+
 static pc_dispatch_result_t build_command_status(
     const pc_protocol_frame_t *request,
     uint32_t mcu_tx_sequence,
@@ -174,23 +193,6 @@ static pc_dispatch_result_t build_command_accepted(
 {
     return build_command_status(request, mcu_tx_sequence,
                                 "accepted", response);
-}
-
-/* 新控制命令使用严格字段集合，防止拼写错误或旧字段被悄悄忽略。 */
-static int object_has_exact_fields(const cJSON *root,
-                                   const char *const *names,
-                                   size_t count)
-{
-    size_t actual = 0U;
-    for (const cJSON *item = root ? root->child : NULL; item; item = item->next)
-        actual++;
-    if (actual != count) return 0;
-
-    for (size_t i = 0U; i < count; i++) {
-        if (cJSON_GetObjectItemCaseSensitive(root, names[i]) == NULL)
-            return 0;
-    }
-    return 1;
 }
 
 typedef struct {
@@ -245,7 +247,7 @@ static int add_number_array(cJSON *object, const char *name,
     return 1;
 }
 
-/* PC主动心跳：只接受空对象{}，返回MCU心跳，不夹带其他状态。 */
+/* 心跳没有必填字段，PC附带的标识不影响MCU回复空对象。 */
 static pc_dispatch_result_t handle_client_heartbeat(
     const pc_protocol_frame_t *request,
     uint32_t mcu_tx_sequence,
@@ -253,11 +255,8 @@ static pc_dispatch_result_t handle_client_heartbeat(
     pc_dispatch_response_t *response)
 {
     static const uint8_t empty_json[] = {'{', '}'};
-
-    if (root->child != NULL) {
-        return build_command_failure(request, mcu_tx_sequence,
-                                     "invalidArgument", response);
-    }
+    (void)request;
+    (void)root;
     return build_response(PC_COMMAND_SERVER_HEARTBEAT, mcu_tx_sequence,
                           empty_json, sizeof(empty_json), response);
 }
@@ -274,11 +273,7 @@ static pc_dispatch_result_t handle_query_tester_info(
     char json[192] = {0};
     pc_dispatch_result_t result;
 
-    /* 先校验查询必须为{}，非法请求不能触发Flash访问。 */
-    if (root->child != NULL) {
-        return build_command_failure(request, mcu_tx_sequence,
-                                     "invalidArgument", response);
-    }
+    (void)root;
     if (pc_tester_info_load(&fru) != 0) {
         return build_command_failure(request, mcu_tx_sequence,
                                      "executionFailed", response);
@@ -365,8 +360,7 @@ static void cancel_power_reply(void)
 static pc_dispatch_result_t handle_stop_test(const pc_protocol_frame_t *request,
     uint32_t sequence, const cJSON *root, pc_dispatch_response_t *response)
 {
-    if (root->child != NULL)
-        return build_command_failure(request, sequence, "invalidArgument", response);
+    (void)root;
     const char *error = pc_test_service_stop();
     if (error) return build_command_failure(request, sequence, error, response);
     cancel_power_reply();
@@ -391,8 +385,8 @@ static pc_dispatch_result_t handle_site_enable(const pc_protocol_frame_t *reques
 static pc_dispatch_result_t handle_round_begin(const pc_protocol_frame_t *request,
     uint32_t sequence, const cJSON *root, pc_dispatch_response_t *response)
 {
-    if (root->child != NULL)
-        return build_command_failure(request, sequence, "invalidArgument", response);
+    (void)request;
+    (void)root;
     return pc_test_round_begin(sequence, response);
 }
 
@@ -449,7 +443,7 @@ static const char *power_state_name(pwr_ctrl_state_t state)
     return s_power_state_names[state];
 }
 
-/* 0x0503严格接收{}，返回逻辑状态；它不代表ADC已经确认实际电压。 */
+/* 0x0503读取电源逻辑状态，实际电压由采样命令返回。 */
 static pc_dispatch_result_t handle_query_power_status(
     const pc_protocol_frame_t *request,
     uint32_t mcu_tx_sequence,
@@ -460,10 +454,8 @@ static pc_dispatch_result_t handle_query_power_status(
     char json[192] = {0};
     pc_dispatch_result_t result;
 
-    if (root->child != NULL) {
-        return build_command_failure(request, mcu_tx_sequence,
-                                     "invalidArgument", response);
-    }
+    (void)request;
+    (void)root;
 
     body = cJSON_CreateObject();
     if (!body ||
@@ -509,10 +501,7 @@ static pc_dispatch_result_t handle_power_on(
 {
     pwr_ctrl_state_t previous;
 
-    if (root->child != NULL) {
-        return build_command_failure(request, mcu_tx_sequence,
-                                     "invalidArgument", response);
-    }
+    (void)root;
     previous = pc_power_state();
     if (previous == PWR_CTRL_STATE_ON)
         return build_command_success(request, mcu_tx_sequence, response);
@@ -547,10 +536,7 @@ static pc_dispatch_result_t handle_power_off(
 {
     pwr_ctrl_state_t state;
 
-    if (root->child != NULL) {
-        return build_command_failure(request, mcu_tx_sequence,
-                                     "invalidArgument", response);
-    }
+    (void)root;
     state = pc_power_state();
     if (state == PWR_CTRL_STATE_OFF)
         return build_command_success(request, mcu_tx_sequence, response);
@@ -570,10 +556,7 @@ static pc_dispatch_result_t handle_reset_rk(
     pc_dispatch_response_t *response)
 {
 
-    if (root->child != NULL) {
-        return build_command_failure(request, mcu_tx_sequence,
-                                     "invalidArgument", response);
-    }
+    (void)root;
 #if defined(ENABLE_V2_POWER_SIMULATION) && ENABLE_V2_POWER_SIMULATION
     pwr_ctrl_state_t state = pc_power_state();
     if (state == PWR_CTRL_STATE_ON) {
@@ -622,13 +605,10 @@ static pc_dispatch_result_t handle_set_boot_mode(
     const cJSON *root,
     pc_dispatch_response_t *response)
 {
-    static const char *const fields[] = {"bootMode"};
     monitor_boot_result_t result;
     uint8_t mode;
 
-    if (!object_has_exact_fields(root, fields,
-                                 sizeof(fields) / sizeof(fields[0])) ||
-        !read_named_value(root, "bootMode", s_boot_mode_values,
+    if (!read_named_value(root, "bootMode", s_boot_mode_values,
                           sizeof(s_boot_mode_values) /
                           sizeof(s_boot_mode_values[0]), &mode)) {
         return build_command_failure(request, mcu_tx_sequence,
@@ -668,10 +648,7 @@ static pc_dispatch_result_t handle_query_boot_mode(
     char json[224] = {0};
     pc_dispatch_result_t result;
 
-    if (root->child != NULL) {
-        return build_command_failure(request, mcu_tx_sequence,
-                                     "invalidArgument", response);
-    }
+    (void)root;
     load_result = pc_boot_get(&mode, &target_mv);
     if (load_result == MONITOR_BOOT_ERR_NOT_SET) {
         return build_command_failure(request, mcu_tx_sequence,
@@ -757,10 +734,7 @@ static pc_dispatch_result_t handle_query_power_monitor(
     double power_mw[MEMORY_MONITOR_RAIL_COUNT];
     pc_dispatch_result_t result;
 
-    if (root->child != NULL) {
-        return build_command_failure(request, mcu_tx_sequence,
-                                     "invalidArgument", response);
-    }
+    (void)root;
     if (!pc_sample_get(&snapshot)) {
         return build_command_failure(request, mcu_tx_sequence,
                                      "executionFailed", response);
@@ -874,42 +848,9 @@ pc_dispatch_result_t pc_dispatch_handle(
     /* 即使本次不响应或报错，也不能让TCP任务误发上一次留下的PDU。 */
     response->length = 0U;
 
-    /* 所有命令（包括未知命令）都先经过一次严格JSON对象校验。 */
-    pc_json_result_t json_result = pc_json_parse_object(
-        request->json, request->json_length, &root, NULL);
-    if (json_result != PC_JSON_OK) {
-        /*
-         * FUNC/PARA重复键按业务参数错误应答；共享入口已经验证UTF-8、词法、语法和
-         * 对象边界，仅因重复键释放树。此错误分支重新取树，只提取唯一合法index，
-         * 绝不执行命令；其他命令的重复键统一按invalidArgument应答。
-         */
-        if ((request->command_id == PC_COMMAND_START_TEST || request->command_id == PC_COMMAND_PARA_START) &&
-            json_result == PC_JSON_ERROR_DUPLICATE_KEY) {
-            root = cJSON_ParseWithLengthOpts((const char *)request->json,
-                                             request->json_length, NULL, 0);
-            if (root) {
-                uint32_t index;
-                const uint32_t *valid_index =
-                    pc_test_start_read_index(root, &index) == PC_TEST_JSON_OK ? &index : NULL;
-                result = build_command_failure_with_index(request, mcu_tx_sequence,
-                                                           "invalidArgument", valid_index, response);
-                cJSON_Delete(root);
-                return result;
-            }
-        }
-        /* 完整帧边界由状态机提供，JSON失败不影响下一帧；不得调用任何业务。 */
-        return build_command_failure(request, mcu_tx_sequence, "invalidArgument", response);
-    }
-
     if (!pc_site_enabled() && request->command_id != PC_COMMAND_SITE_ENABLE &&
         request->command_id != PC_COMMAND_CLIENT_HEARTBEAT) {
-        uint32_t index;
-        const uint32_t *valid_index = NULL;
-        if ((request->command_id == PC_COMMAND_START_TEST || request->command_id == PC_COMMAND_PARA_START) &&
-            pc_test_start_read_index(root, &index) == PC_TEST_JSON_OK)
-            valid_index = &index;
-        cJSON_Delete(root);
-        return build_command_failure_with_index(request, mcu_tx_sequence, "siteDisabled", valid_index, response);
+        return reject_request(request, mcu_tx_sequence, "siteDisabled", response);
     }
 
     /* 算法在途或超时后执行状态未知时，禁止会改变运行环境的业务。
@@ -924,11 +865,7 @@ pc_dispatch_result_t pc_dispatch_handle(
     setting = rk_task_set_pending();
     if (setting && (request->command_id == PC_COMMAND_START_TEST || request->command_id == PC_COMMAND_PARA_START ||
                     request->command_id == PC_COMMAND_SLT_START || request->command_id == PC_COMMAND_SHMOO_START)) {
-        uint32_t index;
-        const uint32_t *valid_index = (request->command_id == PC_COMMAND_START_TEST || request->command_id == PC_COMMAND_PARA_START) &&
-            pc_test_start_read_index(root, &index) == PC_TEST_JSON_OK ? &index : NULL;
-        cJSON_Delete(root);
-        return build_command_failure_with_index(request, mcu_tx_sequence, "busy", valid_index, response);
+        return reject_request(request, mcu_tx_sequence, "busy", response);
     }
 #endif
     if (setting || pc_test_service_busy() || pc_power_service_busy()) {
@@ -936,7 +873,6 @@ pc_dispatch_result_t pc_dispatch_handle(
         for (size_t i = 0U; i < sizeof(test_conflicts) / sizeof(test_conflicts[0]); ++i)
             if (request->command_id == test_conflicts[i]) conflict = 1;
         if (conflict) {
-            cJSON_Delete(root);
             return build_command_failure(request, mcu_tx_sequence, "busy", response);
         }
     }
@@ -948,7 +884,6 @@ pc_dispatch_result_t pc_dispatch_handle(
             if (request->command_id == test_conflicts[i] &&
                 !handoff_mcu_power_allowed(request->command_id == PC_COMMAND_POWER_OFF)) conflict = 1;
         if (conflict) {
-            cJSON_Delete(root);
             return build_command_failure(request, mcu_tx_sequence, "busy", response);
         }
     }
@@ -957,6 +892,9 @@ pc_dispatch_result_t pc_dispatch_handle(
     for (size_t i = 0U; i < sizeof(s_command_table) / sizeof(s_command_table[0]); i++) {
         if (s_command_table[i].command_id == request->command_id) {
             command_matched = 1U;
+            if (pc_request_parse_by_command(request->command_id, request->json,
+                                            request->json_length, &root) != PC_JSON_OK)
+                return reject_request(request, mcu_tx_sequence, "invalidArgument", response);
             result = s_command_table[i].handler(request, mcu_tx_sequence,
                                                 root, response);
             break;
@@ -1099,7 +1037,7 @@ void pc_dispatch_poll(void)
 #if defined(ENABLE_V2_POWER_SIMULATION) && ENABLE_V2_POWER_SIMULATION
     v2_power_sim_poll();
 #endif
-    /* 无连接时仍回收旧测试结果；有连接的响应留给next_response统一发送。 */
+    /* 断线时仍推进业务；能交付的测试结果留给 8888 的发送循环领取。 */
 #if !defined(ENABLE_RK_GATEWAY_TEST) || !ENABLE_RK_GATEWAY_TEST
     (void)pc_test_service_poll(0U, NULL);
 #endif
@@ -1124,18 +1062,51 @@ int pc_dispatch_next_response(uint32_t sequence, pc_dispatch_response_t *respons
     /* 旧隔离镜像仍只有一个RK结果消费者，不能与正式业务同时抢队列。 */
     return rk_gateway_test_poll(sequence, response);
 #else
-    return pc_test_service_poll(sequence, response);
+    if (s_retained_result.length != 0U) {
+        if (!s_replay_result || !response) return PC_DISPATCH_NO_RESPONSE;
+        /* 正文沿用断线前的实际测量值，帧头使用新连接自己的发送序号。 */
+        response->result_index = s_retained_result.result_index;
+        return build_response(s_retained_result.command_id, sequence,
+            s_retained_result.data + PC_PROTOCOL_HEADER_SIZE,
+            s_retained_result.length - PC_PROTOCOL_HEADER_SIZE, response);
+    }
+    int ready = pc_test_service_poll(sequence, response);
+    if (ready == PC_DISPATCH_RESPONSE_READY &&
+        (response->command_id == PC_COMMAND_TEST_RESULT_REPORT ||
+         response->command_id == PC_COMMAND_PARA_RESULT)) {
+        s_retained_result = *response;
+    }
+    return ready;
 #endif
 }
 
 void pc_dispatch_response_sent(uint16_t command)
 {
+    if (command == PC_COMMAND_TEST_RESULT_REPORT || command == PC_COMMAND_PARA_RESULT)
+        s_replay_result = 0U;
     if (command == PC_COMMAND_CHIP_INFO) pc_test_chip_info_sent();
     if (command == PC_COMMAND_SHMOO_RESULT) pc_test_shmoo_point_sent();
 }
 
+void pc_dispatch_discard_result(void)
+{
+    s_retained_result.length = 0U;
+    s_replay_result = 0U;
+}
+
+int pc_dispatch_result_pending(void)
+{
+    return s_retained_result.length != 0U;
+}
+
+void pc_dispatch_result_acked(void)
+{
+    if (!s_replay_result) pc_dispatch_discard_result();
+}
+
 void pc_dispatch_disconnected(void)
 {
+    s_replay_result = s_retained_result.length != 0U;
     s_power_owner_connected = 0U;
     pc_site_disconnected();
     pc_test_service_disconnected();

@@ -59,6 +59,36 @@ typedef struct {
     uint32_t payload_size;
 } record_area_t;
 
+typedef struct {
+    uint16_t schema_version;
+    uint16_t struct_size;
+    uint8_t octets[4]; /* IPv4 的四段按书写顺序保存。 */
+} boot_ip_info_t;
+
+_Static_assert(sizeof(boot_ip_info_t) == 8U, "启动地址记录固定为8字节");
+static const record_area_t s_boot_ip_area = {
+    FLASH_LAYOUT_BOOT_IP_SLOT_A, FLASH_LAYOUT_BOOT_IP_SLOT_B,
+    FLASH_RECORD_TYPE_BOOT_IP, sizeof(boot_ip_info_t),
+};
+
+typedef struct {
+    uint16_t schema_version;
+    uint16_t struct_size;
+    uint8_t valid_mask;
+    uint8_t gain_mask;
+} voltage_cal_info_t;
+
+_Static_assert(sizeof(voltage_cal_info_t) == 6U, "电压档位记录固定为6字节");
+static const record_area_t s_voltage_cal_area = {
+    FLASH_LAYOUT_VOLTAGE_CAL_SLOT_A, FLASH_LAYOUT_VOLTAGE_CAL_SLOT_B,
+    FLASH_RECORD_TYPE_VOLTAGE_CAL, sizeof(voltage_cal_info_t),
+};
+
+static int voltage_masks_valid(uint8_t valid_mask, uint8_t gain_mask)
+{
+    return valid_mask <= 7U && (gain_mask & valid_mask) == gain_mask;
+}
+
 /*
  * FRU v1只用于从已量产/已调试的Flash平滑迁移。它与当前v2的
  * 前138字节字段顺序相同，但在site_label后直接进入22字节保留区。
@@ -208,6 +238,12 @@ static int ipv4_is_zero(const uint8_t address[4])
            address[2] == 0U && address[3] == 0U;
 }
 
+static int boot_ip_is_valid(const uint8_t octets[4])
+{
+    return octets && octets[0] > 0U && octets[0] < 224U && octets[0] != 127U &&
+           octets[3] > 0U && octets[3] < 255U;
+}
+
 static int firmware_info_is_valid(const firmware_version_info_t *info)
 {
     return info != NULL &&
@@ -312,9 +348,17 @@ static int record_payload_is_valid(const record_area_t *area, const void *payloa
         fru_info_b1_v1_t fru192;
         firmware_version_info_t version;
         firmware_version_legacy_t version96;
+        boot_ip_info_t boot_ip;
+        voltage_cal_info_t voltage_cal;
     } aligned;
     if (area->payload_size > sizeof(aligned)) return 0;
     memcpy(&aligned, payload, area->payload_size);
+    if (area->record_type == FLASH_RECORD_TYPE_BOOT_IP) {
+        return boot_ip_is_valid(aligned.boot_ip.octets);
+    }
+    if (area->record_type == FLASH_RECORD_TYPE_VOLTAGE_CAL) {
+        return voltage_masks_valid(aligned.voltage_cal.valid_mask, aligned.voltage_cal.gain_mask);
+    }
     if (area->record_type == FLASH_RECORD_TYPE_FRU) {
         if (area->payload_size == sizeof(aligned.fru)) return fru_is_valid(&aligned.fru);
         if (area->payload_size == sizeof(aligned.fru160)) return fru_v1_is_valid(&aligned.fru160);
@@ -333,6 +377,12 @@ static int record_layout_is_known(const flash_record_header_t *header,
     if (header->format_version != FLASH_RECORD_FORMAT_VERSION ||
         header->record_type != expected_type || prefix[1] != header->payload_length) {
         return 0;
+    }
+    if (expected_type == FLASH_RECORD_TYPE_BOOT_IP) {
+        return prefix[0] == 1U && prefix[1] == sizeof(boot_ip_info_t);
+    }
+    if (expected_type == FLASH_RECORD_TYPE_VOLTAGE_CAL) {
+        return prefix[0] == 1U && prefix[1] == sizeof(voltage_cal_info_t);
     }
     if (expected_type == FLASH_RECORD_TYPE_FRU) {
         return (prefix[0] == 2U && prefix[1] == sizeof(fru_info_t)) ||
@@ -456,6 +506,7 @@ static slot_state_t read_legacy_slot(flash_if_t *flash, const record_area_t *are
         fru_info_t fru;
         return read_legacy_fru_slot(flash, address, &fru, header);
     }
+    if (area->record_type != FLASH_RECORD_TYPE_FIRMWARE_VERSION) return SLOT_INVALID;
     firmware_version_legacy_t version;
     return read_slot(flash, &s_version_legacy_area, address, &version, header);
 }
@@ -479,6 +530,10 @@ static int load_record(flash_if_t *flash, const record_area_t *area,
 
     state_a = read_slot(flash, area, area->slot_a, payload_a, &header_a);
     state_b = read_slot(flash, area, area->slot_b, payload_b, &header_b);
+
+    /* 配置副本读失败时无法确定最新值，不能据旧值报告保存成功。 */
+    if ((area == &s_boot_ip_area || area == &s_voltage_cal_area) &&
+        (state_a == SLOT_IO_ERROR || state_b == SLOT_IO_ERROR)) return FLASH_STORE_ERR_IO;
 
     /* 即使另一个副本可读，也不能把有效未知格式当损坏并触发默认写入。 */
     if (state_a == SLOT_UNSUPPORTED || state_b == SLOT_UNSUPPORTED) {
@@ -597,6 +652,54 @@ static int save_record(flash_if_t *flash, const record_area_t *area,
         *generation = next_generation;
     }
     return FLASH_STORE_OK;
+}
+
+int boot_ip_record_load(flash_if_t *flash, uint8_t octets[4])
+{
+    if (!octets) return FLASH_STORE_ERR_PARAM;
+    boot_ip_info_t current;
+    int rc = load_record(flash, &s_boot_ip_area, &current, NULL);
+    if (rc == FLASH_STORE_OK) memcpy(octets, current.octets, sizeof(current.octets));
+    return rc;
+}
+
+/* 同一块板重复提交相同的运行配置时不擦写；两类小记录都带 schema 和长度。 */
+static int save_app_config(flash_if_t *flash, const record_area_t *area, const void *value)
+{
+    union { boot_ip_info_t ip; voltage_cal_info_t cal; } current;
+    if (!flash || !flash->write) return FLASH_STORE_ERR_PARAM;
+    int rc = load_record(flash, area, &current, NULL);
+    if (rc == FLASH_STORE_OK && memcmp(&current, value, area->payload_size) == 0) return rc;
+    if (rc != FLASH_STORE_OK && rc != FLASH_STORE_ERR_CORRUPT && rc != FLASH_STORE_ERR_NOT_FOUND)
+        return rc;
+    return save_record(flash, area, value, NULL);
+}
+
+int boot_ip_record_save(flash_if_t *flash, const uint8_t octets[4])
+{
+    if (!boot_ip_is_valid(octets)) return FLASH_STORE_ERR_PARAM;
+    boot_ip_info_t value = {1U, sizeof(boot_ip_info_t), {0}};
+    memcpy(value.octets, octets, sizeof(value.octets));
+    return save_app_config(flash, &s_boot_ip_area, &value);
+}
+
+int voltage_cal_record_load(flash_if_t *flash, uint8_t *valid_mask, uint8_t *gain_mask)
+{
+    if (!valid_mask || !gain_mask) return FLASH_STORE_ERR_PARAM;
+    voltage_cal_info_t value;
+    int rc = load_record(flash, &s_voltage_cal_area, &value, NULL);
+    if (rc == FLASH_STORE_OK) {
+        *valid_mask = value.valid_mask;
+        *gain_mask = value.gain_mask;
+    }
+    return rc;
+}
+
+int voltage_cal_record_save(flash_if_t *flash, uint8_t valid_mask, uint8_t gain_mask)
+{
+    if (!voltage_masks_valid(valid_mask, gain_mask)) return FLASH_STORE_ERR_PARAM;
+    voltage_cal_info_t value = {1U, sizeof(voltage_cal_info_t), valid_mask, gain_mask};
+    return save_app_config(flash, &s_voltage_cal_area, &value);
 }
 
 int firmware_version_load(flash_if_t *flash, firmware_version_info_t *info,

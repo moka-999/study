@@ -6,7 +6,7 @@
 
 - PC为TCP Client，B1 MCU为TCP Server，服务端口为8888；每块B1一次只服务一个PC连接。
 - PC主动连接MCU；连接后由PC发送查询或控制命令，MCU返回响应或测试结果。
-- 包体使用UTF-8 JSON对象；无参数时发送 `{}`。
+- PC 组包时可统一使用 UTF-8 JSON 对象。B1 收齐整帧后按命令号处理。无参请求 `0002/0101/0104/0106/0501/0502/0503/0505/0507/0601` 跳过整个正文，长度为 18 的空正文也可用。有参请求按下文定义读取字段。
 - PC–MCU与MCU–RK是两套独立协议，PC侧不处理RK的串口帧或序号。
 - 温控由PC直接与B2通信，B1不执行或转发温控命令。
 
@@ -28,13 +28,13 @@
 | CommandID | 2 | 命令编号，见下表 |
 | Seq | 4 | 发送流水号；PC和MCU分别递增，不回显请求Seq，与RK序号无关 |
 | Reserved | 2 | 保留字段，发送时填0 |
-| JSON Body | N | UTF-8编码的JSON对象 |
+| JSON Body | N | 按第 1 节取值。有参命令使用对象，无参命令可省略正文 |
 
-- Length=18+UTF-8包体字节数；接收须支持半包、粘包和连续多包。
-- JSON为对象，不带注释、尾随逗号、重复键或结尾NUL；`null`不是字符串`"null"`。
+- Length 等于 18 加上正文的实际字节数，接收支持半包、粘包和连续多包。
+- 有参请求按字段所在层级取值。扩展值只扫描到边界，不校验内容，例如 `0506` 可发 `{"remark":abcd,"bootMode":"fspiM1"}`。已用字段仍须符合类型、范围和唯一性。未闭合的引号或括号可能使下一字段无法定位，此时返回 `invalidArgument`。
 - 每条连接双方发送Seq各自从1开始，完整帧成功提交后加1；u32回绕到0，重连重新从1开始。接收不改变本端计数，允许双向同号。
 - Seq只作流水号，不回显、不作业务匹配；关联字段及串行规则见各命令。
-- 完整帧的坏JSON回0006 failed/invalidArgument；无法恢复的非法头或半帧空闲超过500ms可断连。正常连接空闲不按半帧超时处理。
+- 有参请求的必填字段缺失、格式无效或边界不完整时回 `0006 failed/invalidArgument`。无法恢复的非法头或半帧空闲超过 500 ms 可断连。正常连接空闲不按半帧超时处理。
 
 ## 3. 命令编号
 
@@ -54,12 +54,14 @@
 | 0x0103 | CMD_START_FUNC_TEST | PC→MCU：开始一个FUNC算法项 |
 | 0x0104 | CMD_STOP_TEST | PC→MCU：停止当前执行并关闭RK，保留整轮 |
 | 0x0105 | CMD_FUNC_TEST_RESULT_REPORT | MCU→PC：FUNC算法结果 |
-| 0x0106 | CMD_START_TEST_ROUND | PC→MCU：整轮开始，包体为{} |
+| 0x0106 | CMD_START_TEST_ROUND | PC→MCU：整轮开始，无业务参数 |
 | 0x0107 | CMD_FINISH_TEST_ROUND | PC→MCU：提交失败芯片清单，结束本轮并更新镜像结果灯 |
 | 0x0108 | CMD_START_PARA_TEST | PC→MCU：开始一个PARA算法项 |
 | 0x0109 | CMD_PARA_TEST_RESULT_REPORT | MCU→PC：PARA算法结果 |
 | 0x010A | CMD_START_SLT_TEST | PC→MCU：开始整次SLT测试 |
 | 0x010B | CMD_SLT_TEST_RESULT_SUBMIT | PC→MCU：回送SLT汇总结果 |
+| 0x010E | PC_COMMAND_SHMOO_START | PC→MCU，启动独立二维或三维 Shmoo 扫描 |
+| 0x010F | PC_COMMAND_SHMOO_RESULT | MCU→PC，逐点上报两颗镜像的结果 |
 | 0x0501 | CMD_POWER_ON | PC→MCU：启动RK及内存电源 |
 | 0x0502 | CMD_POWER_OFF | PC→MCU：关闭RK及内存电源 |
 | 0x0503 | CMD_QUERY_POWER_STATUS | PC→MCU：查询电源状态 |
@@ -83,7 +85,7 @@
 
 | PC请求 | 成功时MCU响应 | 业务失败时MCU响应 |
 |---|---|---|
-| 0x0002 心跳 | 0x0001 + `{}` | 完整帧的JSON/参数错误回0x0006 failed |
+| 0x0002 心跳 | 0x0001 + `{}` | 无业务参数，收到完整帧即可应答 |
 | 0x0101 查询测试仪 | 0x0102 测试仪信息 | 0x0006 failed |
 | 0x0103 FUNC开始 | 0x0006 accepted；完整启动准备另回completed；最终结果0x0105 | 0x0006 failed |
 | 0x0106 整轮开始 | 0x0006 completed，本轮已开始 | 0x0006 failed |
@@ -105,7 +107,7 @@
 
 ### 4.1 心跳（0x0001 / 0x0002）
 
-PC发送0x0002，MCU返回0x0001；双方包体均为 `{}`，各自使用本端递增的Seq，不回显对方Seq。
+PC 发送 `0x0002`，包体可以是 `{}` 或带扩展字段的对象，例如 `{"serverid":"123456"}`。MCU 回复 `0x0001` 和 `{}`。双方各自使用本端递增的 Seq。
 
 ### 4.2 登录请求（0x0003）
 
@@ -225,7 +227,7 @@ PC→MCU，每次提交一个FUNC算法。
 | timeoutMs | integer 可选 | 省略或0不限算法等待；非零1..86400000ms；不是启动等待时限 |
 | TimingParameters | object 必填 | 默认填{}；子字段可部分提供，均为字符串；当前仅校验保存，不写RK |
 
-七个根字段必填，含TimingParameters；仅timeoutMs可省略。TimingParameters须为对象，使用默认时序填{}，缺失或null回invalidArgument。不接受未知字段；power不继承上次值。
+七个根字段必填，含TimingParameters；仅timeoutMs可省略。TimingParameters须为对象，使用默认时序填{}，缺失或null回invalidArgument。附加字段会被忽略，power 仅取本次请求的配置。
 
 TimingParameters子字段均为可选字符串，可只填部分项或空字符串。未填项不补默认值、不继承上一请求。当前仅校验保存，不写RK；accepted/completed不表示时序已生效。
 
@@ -260,11 +262,13 @@ TimingParameters子字段均为可选字符串，可只填部分项或空字符�
 
 0006的requestCommandId=259，合法algorithmIndex原样带回。测试期间心跳、查询可继续；新测试、改电源/Boot/电压可能返回busy。
 
-断线不取消RK，也不向新连接补发旧结果；等待期间不会自动解除busy。提前收尾见0107。
+单上位机运行 FUNC/PARA 时，8888 断线后保留本轮。PC 重连同一块 B1 的 8888 即可继续接收，原测试无需重发 `0106`、`0103` 或 `0108`。若结果已生成，MCU 在新连接自动发送 PC 的 TCP 栈尚未完整确认的 `0105` 或 `0109`，使用新连接的 Seq。PC 无需发送业务确认包。
+
+结果保存在 MCU RAM。若 PC 已收到完整结果而最后的 TCP 确认丢失，重连后可能收到同一结果，PC 可按当前轮次和算法项去重。MCU 复位后缓存失效。主动停止、结束整轮或关站会废弃待发结果。
 
 ### 4.8 停止测试（0x0104）
 
-PC→MCU，包体必须为`{}`。停止当前FUNC、PARA或SLT，废弃尚未交付的结果，沿既有电源流程关闭RK；不等待RK取消应答或EDK RELEASE。真实OFF、串口恢复和内部队列清理完成后，回复：
+PC→MCU，无必填字段，示例为 `{}`。停止当前FUNC、PARA或SLT，废弃尚未交付的结果，沿既有电源流程关闭RK；不等待RK取消应答或EDK RELEASE。真实OFF、串口恢复和内部队列清理完成后，回复：
 
 ```json
 {"requestCommandId":260,"status":"completed"}
@@ -342,11 +346,15 @@ MCU→PC。每个FUNC算法上报一包，当前为两个镜像各一颗DDR的�
 | 无有效数据 | 对应值为null；完全无数据时measurementData=null，不用0代替 |
 | 统计区间 | 本次算法投递前清零、结束冻结；不计启动准备，查询不清零 |
 
+B1 的 FUNC 结果优先采用本次窗口内的 AD7124 电压样本。某一路没有有效 AD 样本时，该路使用同一窗口内 PAC1934 的 VBUS 样本统计。两种来源分别计算。电流仍取 PAC1934，有效样本只有一个时，该项的平均、最大、最小值相同。
+
+B1 上报的 AD 电压按本板 VDD1、VDD2、VDDQ 各自确认的系数换算，再参与平均、最大和最小值统计。上电稳态期间以 PAC VBUS 对照选取 1.000 或 1.010，尚未确认的轨用 1.000。0105、0109 和 0602 使用同一换算；短 FUNC 回退到 PAC 的轨直接使用 PAC 读数。PC 下发的 TPS 目标电压按原值执行。
+
 采样异常不等于芯片FAIL；0107提前结束后的结果不再上报。SLT格式见4.15，PARA格式见4.13。
 
 ### 4.10 整轮开始（0x0106）
 
-PC→MCU。开始一轮测试，不携带加热属性或灯状态。
+PC→MCU。`0106` 无参数，收到完整帧即按当前状态尝试开轮。`{}`、`{"abcd":"abcd"}`、`{"abcd":abcd,}` 在该命令上的效果相同。
 
 ```json
 {}
@@ -641,7 +649,7 @@ PC→MCU，独立调压接口；成功回0006 completed。正常训练目标由0
 }
 ```
 
-四个字段必填，格式与4.7的power一致；不附带其他字段。
+这四个字段必填，格式与 4.7 的 power 一致。
 
 | 电源轨 | 可编码电压（mV） | 原生步进（mV） | LPDDR4标称（mV） | LPDDR4X标称（mV） | LPDDR4安全范围（mV） | LPDDR4X安全范围（mV） |
 |---|---:|---:|---:|---:|---:|---:|
@@ -724,6 +732,16 @@ PC反向发送0x0602时，MCU返回0x0006 failed/invalidDirection。
 ### 4.31 固件升级完成（0x0903，保留）
 
 当前不发送。0901～0903编号不用于其它业务。
+
+### 4.32 Shmoo 扫描及逐点结果（0x010E / 0x010F）
+
+PC 单独发 `010E`。X 选一路 `vdd1/vdd2/vddq`，按 mV 扫描。Y 选 `Freq`，按闭区间 `[min,max]` 从低到高取 266、533、800、1066、1333、1600、1866、2133 MHz，`y.step` 可省略，填写也不影响选档。上下限都为 -1 时只用默认启动频率。区间内没有可用频点时回 `invalidArgument`。三维时 Z 选一项普通时序。X 和 Z 用正整数步长，X 先递增，其次 Y，最后 Z。
+
+```json
+{"algorithmType":"functional","algorithmName":"gtest-rand","memoryType":"LPDDR4X","shmoo":{"x":{"type":"vddq","min":600,"max":605,"step":5},"y":{"type":"Freq","min":400,"max":1200}},"power":{},"reboot":false}
+```
+
+示例共六点，每点从 `fspiM1` 冷启动。`power` 和 `reboot` 在此命令中忽略。受理后回 `0006 accepted`，每个坐标发一包 `010F`。两颗镜像分别上报 `shmoopoint` 和 `testStatus`（1 为 PASS，0 为 FAIL）。最后一包的 `shmooprogress` 为 `completed`，其余为 `running`。
 
 ## 5. 业务命令补充格式
 

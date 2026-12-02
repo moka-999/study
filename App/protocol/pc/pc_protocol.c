@@ -59,7 +59,7 @@ void pc_json_configure_allocator(void *(*allocate)(size_t),
 }
 
 /* RFC 3629：同时拒绝过长编码、UTF-16代理区以及大于 U+10FFFF 的码点。 */
-static int utf8_is_valid(const uint8_t *text, size_t length, size_t *bad_offset)
+int pc_json_utf8_is_valid(const uint8_t *text, size_t length, size_t *bad_offset)
 {
     size_t i = 0U;
     while (i < length) {
@@ -212,7 +212,7 @@ pc_json_result_t pc_json_parse_object(const uint8_t *json,
      * 先独立校验UTF-8。cJSON只负责JSON语法，不会替应用拒绝所有非法UTF-8，
      * 提前检查可保证后续保存、日志和PC显示接收到的都是合法文本。
      */
-    if (!utf8_is_valid(json, json_length, &offset)) {
+    if (!pc_json_utf8_is_valid(json, json_length, &offset)) {
         if (error_offset) *error_offset = offset;
         return PC_JSON_ERROR_UTF8;
     }

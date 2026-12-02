@@ -10,7 +10,7 @@
     "{\"testerId\":" tester ",\"siteId\":" site ",\"siteEnabled\":" enabled ",\"dutEnabled\":" groups "}"
 #define SITE_BODY(enabled, groups) SITE_TARGET("2", "3", enabled, groups)
 #define GROUP(index, dut) "{\"mirrorIndex\":" index ",\"dut\":" dut "}"
-#define ONLY_FIRST "[" GROUP("1","[false]") "," GROUP("0","[true]") "]"
+#define ONLY_FIRST "[" GROUP("1","[false,]") "," GROUP("0","[true]") ",]"
 #define OPEN_TARGET(tester, site) SITE_TARGET(tester, site, "true", ONLY_FIRST)
 #define CLOSE_SITE SITE_BODY("false", "null")
 #define OPEN_FIRST SITE_BODY("true", ONLY_FIRST)
@@ -151,7 +151,8 @@ void test_main(void)
     cJSON_free(para);
     queued_response = (rk_response_t){.cookie = queued_request.cookie, .status = RK_RESPONSE_COMPLETE};
     response_ready = 1;
-    const char *close_zero = SITE_TARGET("0", "0", "false", "[{}]");
+    /* 关站只要求dutEnabled存在；即使其位于siteEnabled前面，也不解释组和灯值。 */
+    const char *close_zero = "{\"dutEnabled\":ignored,\"testerId\":0,\"siteId\":0,\"siteEnabled\":false,}";
     if (B1_010C_CHECK_TESTER_ID || B1_010C_CHECK_SITE_ID) {
         site_request(close_zero, "failed", "invalidArgument");
         CHECK(pc_site_enabled() && pc_test_service_busy() && !stop_requested);

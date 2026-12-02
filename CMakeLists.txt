@@ -133,6 +133,7 @@ add_executable(b1
     Core/Src/stm32h7xx_hal_timebase_tim.c
     LWIP/App/lwip.c
     LWIP/Target/ethernetif.c
+    LWIP/Target/b1_tcp_progress.c
     LWIP/Target/eth_custom_phy_interface.c
     HAL_Drv/qspi_hw.c
     HAL_Drv/i2c_hw.c
@@ -149,6 +150,8 @@ add_executable(b1
     App/diagnostics/rk_trace.c
     App/diagnostics/rk_ddr_capacity.c
     App/protocol/pc/pc_protocol.c
+    App/protocol/pc/pc_request_fields.c
+    App/protocol/pc/pc_request_schema.c
     App/protocol/pc/pc_state_machine.c
     App/protocol/pc/pc_dispatch.c
     App/protocol/pc/pc_tester_info.c
@@ -172,6 +175,7 @@ add_executable(b1
     App/tasks/rk/rk_idd.c
     App/tasks/rk/rk_link.c
     App/tasks/common/monitor_task.c
+    App/tasks/common/monitor_voltage_cal.c
     App/tasks/common/task_watchdog.c
     App/protocol/b2/b2_protocol.c
     App/protocol/b2/b2_state_machine.c

@@ -27,7 +27,7 @@ static const rk_command_descriptor_t s_command_table[] = {
     {14U, "gtest-walkbits1",     RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 1位行走测试。 */
     {15U, "gtest-bitspread",     RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 位扩散测试。 */
     {16U, "gtest-bitflip",       RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 位翻转测试。 */
-    {17U, "mats",               RK_COMMAND_CATEGORY_FUNCTIONAL}, /* MATS测试，不是保留编号。 */
+    {0x91U, "mats",             RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 临时使用 RK 优化版 MATS；原版命令为 0x11。 */
     {18U, "marchx",             RK_COMMAND_CATEGORY_FUNCTIONAL}, /* March X测试。 */
     {19U, "marchc-",            RK_COMMAND_CATEGORY_FUNCTIONAL}, /* March C-测试。 */
     {20U, "marchc+",            RK_COMMAND_CATEGORY_FUNCTIONAL}, /* March C+测试。 */

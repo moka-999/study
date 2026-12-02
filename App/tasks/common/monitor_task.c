@@ -6,6 +6,7 @@
  * 快照留给新PC–MCU JSON业务层读取，不再向旧TLV TCP队列发文本。
  */
 #include "monitor_task.h"
+#include "monitor_voltage_cal.h"
 #include "device_wait.h"
 #include "task_watchdog.h"
 #include "board_interfaces.h"
@@ -44,6 +45,7 @@ static mcp4725_t s_boot_dac;
 static boot_mode_t s_boot_mode;
 static uint8_t s_boot_mode_valid;
 static idd_stats_t s_idd_stats; /* 统计独立于最新快照；只在短临界区访问，不含器件IO。 */
+static idd_metric_stats_t s_func_vbus[MEMORY_MONITOR_RAIL_COUNT]; /* 窗口内的 PAC 总线电压，单位 mV。 */
 
 #define MEMORY_IO_LOCK_TIMEOUT_MS 500U
 /* 以下是软件调度/失效期限，不是器件已验收的实际采样率。 */
@@ -114,6 +116,7 @@ int monitor_idd_start(uint32_t duration_ms, uint32_t minimum_samples)
         taskENTER_CRITICAL();
         idd_stats_poll(&s_idd_stats, HAL_GetTick());
         result = idd_stats_begin(&s_idd_stats, HAL_GetTick(), duration_ms, minimum_samples);
+        if (result == IF_OK) memset(s_func_vbus, 0, sizeof(s_func_vbus));
         taskEXIT_CRITICAL();
     }
     xSemaphoreGive(s_memory_io_mutex);
@@ -134,14 +137,30 @@ void monitor_idd_finish(void)
     taskEXIT_CRITICAL();
 }
 
-int monitor_idd_get(idd_stats_t *out)
+static int copy_stats(idd_stats_t *out, int use_func_vbus)
 {
     if (!out) return 0;
     taskENTER_CRITICAL();
     idd_stats_poll(&s_idd_stats, HAL_GetTick());
     *out = s_idd_stats;
+    if (use_func_vbus) {
+        for (unsigned rail = 0; rail < MEMORY_MONITOR_RAIL_COUNT; ++rail) {
+            if (out->voltage[rail].valid_count == 0U && s_func_vbus[rail].valid_count != 0U)
+                out->voltage[rail] = s_func_vbus[rail];
+        }
+    }
     taskEXIT_CRITICAL();
     return 1;
+}
+
+int monitor_idd_get(idd_stats_t *out)
+{
+    return copy_stats(out, 0);
+}
+
+int monitor_func_result_get(idd_stats_t *out)
+{
+    return copy_stats(out, 1);
 }
 
 /*
@@ -188,7 +207,10 @@ pwr_ctrl_result_t monitor_request_power_off(uint32_t now_ms)
     if (!memory_io_take_for_power(&now_ms))
         return PWR_CTRL_ERR_RESOURCE_BUSY;
     result = pwr_ctrl_request_off(now_ms);
-    if (result == PWR_CTRL_OK) monitor_idd_cancel();
+    if (result == PWR_CTRL_OK) {
+        monitor_cal_reset_candidates();
+        monitor_idd_cancel();
+    }
     xSemaphoreGive(s_memory_io_mutex);
     return result;
 }
@@ -277,6 +299,7 @@ pwr_ctrl_result_t monitor_apply_ddr_config(
         } else {
             /* PC须在RK完成DDR初始化后下发；ready强制门待双方业务握手冻结。 */
             monitor_idd_cancel(); /* 实际调压前终止旧条件窗口，写失败也可能改变电压。 */
+            monitor_cal_reset_candidates();
             result = pwr_ctrl_apply_ddr_steps(steps);
         }
     } else if (state == PWR_CTRL_STATE_FAULT) {
@@ -312,7 +335,14 @@ static void feed_sample_group(const memory_monitor_sample_t *sample,
 {
     uint32_t end_ms = HAL_GetTick();
     taskENTER_CRITICAL();
-    (void)idd_stats_feed_groups(&s_idd_stats, begin_ms, end_ms, sample, group);
+    int accepted = idd_stats_feed_groups(&s_idd_stats, begin_ms, end_ms, sample, group);
+    /* 只用本窗口接纳的 PAC 新样本。该轨一旦有 AD 电压，0105 将完全采用 AD。 */
+    if (accepted == 1 && group == MEMORY_MONITOR_VALID_IDD && (sample->valid_mask & group) != 0U) {
+        for (unsigned rail = 0; rail < MEMORY_MONITOR_RAIL_COUNT; ++rail) {
+            if (s_idd_stats.voltage[rail].valid_count == 0U)
+                idd_metric_add(&s_func_vbus[rail], sample->idd[rail].vbus_mv, 1);
+        }
+    }
     taskEXIT_CRITICAL();
     monitor_publish_sample(sample, group, begin_ms, end_ms);
 }
@@ -347,6 +377,7 @@ void StartMonitorTask(void *argument)
     /* B1：PAC使用PH4/PH5软件I2C；AD使用SPI4/PE11，不占B2保活SPI2。 */
     memory_monitor_configure(&s_monitor, &i2c4_if, &spi4_if,
                              B1_SPI4_NCS_PORT, B1_SPI4_NCS_PIN, monitor_wait_ms);
+    monitor_cal_load();
     vTaskDelay(pdMS_TO_TICKS(1000U));
 
     for (;;) {
@@ -377,6 +408,7 @@ void StartMonitorTask(void *argument)
                 } else {
                     snapshot.memory.valid_mask &= (uint8_t)~MEMORY_MONITOR_VALID_IDD;
                 }
+                monitor_cal_observe_pac(&snapshot.memory, HAL_GetTick());
 
                 now_ms = HAL_GetTick();
                 if ((ready_groups & MEMORY_MONITOR_VALID_VOLTAGE) != 0U &&
@@ -386,11 +418,17 @@ void StartMonitorTask(void *argument)
                                                              now_ms, &begin_ms);
                     last_adc_ms = HAL_GetTick();
                     if (result != 0) {
-                        if (result > 0) voltage_ms = begin_ms;
+                        if (result > 0) {
+                            voltage_ms = begin_ms;
+                            monitor_cal_apply_ad(&snapshot, begin_ms, last_adc_ms);
+                        } else {
+                            monitor_cal_reset_candidates();
+                        }
                         feed_sample_group(&snapshot.memory, MEMORY_MONITOR_VALID_VOLTAGE, begin_ms);
                     }
                 } else if ((ready_groups & MEMORY_MONITOR_VALID_VOLTAGE) == 0U) {
                     snapshot.memory.valid_mask &= (uint8_t)~MEMORY_MONITOR_VALID_VOLTAGE;
+                    monitor_cal_reset_candidates();
                 }
 
                 now_ms = HAL_GetTick();
@@ -403,6 +441,7 @@ void StartMonitorTask(void *argument)
             } else {
                 memory_monitor_invalidate(&s_monitor);
                 monitor_idd_cancel();
+                if (was_on) monitor_cal_reset_candidates();
                 memset(&snapshot.memory, 0, sizeof(snapshot.memory));
                 was_on = 0U;
             }
@@ -410,11 +449,13 @@ void StartMonitorTask(void *argument)
         } else {
             snapshot.power_state = pwr_ctrl_get_state();
             snapshot.memory.valid_mask = 0U;
+            monitor_cal_reset_candidates();
         }
 
         /* 所有本轮读取交付后再推进IDD窗口。 */
         monitor_publish_sample(NULL, 0U, HAL_GetTick(), HAL_GetTick());
         update_snapshot_age(&snapshot, voltage_ms, current_ms, HAL_GetTick());
+        monitor_cal_storage_poll(&snapshot, HAL_GetTick());
         publish_snapshot(&snapshot);
         task_watchdog_progress(TASK_WATCHDOG_MONITOR);
         vTaskDelay(delay);

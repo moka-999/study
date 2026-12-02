@@ -88,6 +88,9 @@ int pc_protocol_build_response(uint16_t response_command_id,
 void pc_json_configure_allocator(void *(*allocate)(size_t),
                                  void (*deallocate)(void *));
 
+/* 校验指定字节区间的 UTF-8 编码。text 必须可读，bad_offset 可为 NULL。 */
+int pc_json_utf8_is_valid(const uint8_t *text, size_t length, size_t *bad_offset);
+
 /**
  * @brief 严格解析UTF-8 JSON对象，拒绝重复键和尾随非空白数据。
  * @param[in] json 非NULL正文，不要求NUL结尾；拒绝原始或转义的内嵌NUL。

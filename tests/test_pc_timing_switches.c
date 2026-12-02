@@ -70,7 +70,7 @@ static void switch_execute(uint16_t command, const char *frequency, int external
                 response_ready = 1;
             } else {
                 CHECK(command != PC_COMMAND_SLT_START && algorithms == 0U);
-                CHECK(queued_request.command_id == (command == PC_COMMAND_PARA_START ? 21U : 17U));
+                CHECK(queued_request.command_id == (command == PC_COMMAND_PARA_START ? 21U : TEST_MATS_COMMAND));
                 ++algorithms;
             }
         }
@@ -150,7 +150,7 @@ void test_main(void)
     CHECK(pc_dispatch_next_response(92U, &response) == 0 && queue_calls == previous_queue);
     readback_held = 0;
     CHECK(pc_dispatch_next_response(92U, &response) == 0 && queue_calls == previous_queue + 1U);
-    CHECK(readback_arms == previous_arms && queued_request.command_id == 17U);
+    CHECK(readback_arms == previous_arms && queued_request.command_id == TEST_MATS_COMMAND);
     result_is(0U, NULL, site_label);
 
     char *external = switch_request(PC_COMMAND_START_TEST, "2133", 1);

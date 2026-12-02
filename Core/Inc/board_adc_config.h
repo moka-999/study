@@ -2,6 +2,12 @@
 #ifndef BOARD_ADC_CONFIG_H
 #define BOARD_ADC_CONFIG_H
 
+/* 以 PAC 为参考，连续独立 AD 三轨扫描均满足以下 mV 判据后才锁定对应轨。 */
+#define BOARD_AD_CAL_SCANS              4U
+#define BOARD_AD_CAL_STABLE_SPAN_MV     4
+#define BOARD_AD_CAL_MAX_RESIDUAL_MV    6
+#define BOARD_AD_CAL_MIN_ADVANTAGE_MV   2
+
 /* 0使用内部2.5V；1使用AVDD。修改后须重编译并重新初始化ADC。 */
 #ifndef BOARD_AD_USE_AVDD_REFERENCE
 #define BOARD_AD_USE_AVDD_REFERENCE 1U

@@ -9,7 +9,7 @@
 
 /* 算法类别供PC入口核对，禁止把IDD名称经FUNC命令下发；不是线上的TLV字段。 */
 typedef enum {
-    RK_COMMAND_CATEGORY_FUNCTIONAL = 0, /* 功能测试，命令号1..20。 */
+    RK_COMMAND_CATEGORY_FUNCTIONAL = 0, /* 功能测试，无参数。 */
     RK_COMMAND_CATEGORY_PARAMETRIC     /* 参数测试，IDD命令号21..36。 */
 } rk_command_category_t;
 
@@ -18,7 +18,7 @@ typedef enum {
  * MCU把命令送到RK执行，不为每个算法实现一份本地执行函数。
  */
 typedef struct {
-    uint16_t command_id; /* 算法编号1..36；17=MATS，21..36按IDD原文编号。 */
+    uint16_t command_id; /* RK 线上的算法编号，由命令目录按名称映射。 */
     const char *name;    /* 指向静态只读字符串，例如"gtest-xor"；不允许修改/释放。 */
     rk_command_category_t category; /* 名称区分大小写；PC须同时核对算法类别。 */
 } rk_command_descriptor_t;
@@ -31,7 +31,7 @@ const rk_command_descriptor_t *rk_command_find_by_name(const char *name);
 
 /* 业务层投递的请求副本；发送帧由RK任务统一组装，调用者不操作UART。 */
 typedef struct {
-    uint16_t command_id;       /* FUNC 1..20只发编号，IDD 21..36附进入/退出动作；时序为0x25/0x26/0x28..0x34。 */
+    uint16_t command_id;       /* FUNC 只发编号，IDD 21..36 附进入/退出动作；时序为 0x25/0x26/0x28..0x34。 */
     uint32_t cookie;           /* 调用方关联令牌，不是任何一侧的线上Seq。 */
     uint32_t timeout_ms;       /* 结果等待毫秒数；0不限时，非0超时也不自动重发测试。 */
     uint32_t parameter_value;  /* 仅0x25/0x26/0x28..0x34使用；无应答设置，算法必须填0。 */

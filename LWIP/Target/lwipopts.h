@@ -113,6 +113,8 @@
 #define CHECKSUM_CHECK_ICMP6 0
 /*-----------------------------------------------------------------------------*/
 /* USER CODE BEGIN 1 */
+#define LWIP_TCP_KEEPALIVE 1  /* 支持每条连接单独配置探测间隔及次数。 */
+#define LWIP_HOOK_FILENAME "b1_tcp_progress.h"
 #define MEM_SIZE        (30*1024)  /* LwIP heap 30KB */
 #define TCP_SND_BUF         (12*1024)
 #define MEMP_NUM_TCP_SEG    36

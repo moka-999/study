@@ -16,6 +16,7 @@
 #include "main.h"
 #include "qspi_hw.h"
 #include "board_storage_config.h"
+#include "flash_layout.h"
 #include "hal_if.h"
 #include "cmsis_os2.h"
 #include <string.h>
@@ -31,9 +32,7 @@ extern QSPI_HandleTypeDef hqspi;
 /* ── 工具: 快速写使能 (单线) ── */
 static int _write_enable(void)
 {
-#if !APP_FLASH_WRITABLE
-    return IF_ERR;
-#else
+    if (!BOARD_W25_PRESENT) return IF_ERR;
     uint8_t status;
     if (qspi_wait_busy(BUSY_TO_MS) != IF_OK ||
         qspi_read_status(W25Q_CMD_READ_STATUS2, &status) != IF_OK ||
@@ -45,7 +44,6 @@ static int _write_enable(void)
         qspi_read_status(W25Q_CMD_READ_STATUS1, &status) != IF_OK ||
         (status & W25Q_SR1_WEL) == 0U) return IF_ERR;
     return IF_OK;
-#endif
 }
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -196,7 +194,7 @@ static int verify_erased(uint32_t address, uint32_t size, uint32_t timeout_ms)
  * 扇区擦除 (4KB), 单线指令+地址, 无数据
  * ═══════════════════════════════════════════════════════════════════ */
 
-int qspi_erase_sector(uint32_t addr)
+static int erase_sector(uint32_t addr)
 {
     if (addr >= W25Q_CAPACITY || (addr % W25Q_SECTOR_SIZE) != 0U) return IF_ERR;
     if (_write_enable() != HAL_OK) return -1;
@@ -214,12 +212,18 @@ int qspi_erase_sector(uint32_t addr)
     return verify_erased(addr, W25Q_SECTOR_SIZE, ERASE_TO_MS);
 }
 
+int qspi_erase_sector(uint32_t addr)
+{
+    return APP_FLASH_WRITABLE ? erase_sector(addr) : IF_ERR;
+}
+
 /* ═══════════════════════════════════════════════════════════════════
  * 块擦除 (32KB/64KB), 单线指令+地址, 无数据
  * ═══════════════════════════════════════════════════════════════════ */
 
 int qspi_erase_block32(uint32_t addr)
 {
+    if (!APP_FLASH_WRITABLE) return IF_ERR;
     if (addr >= W25Q_CAPACITY || (addr % W25Q_BLOCK32_SIZE) != 0U) return IF_ERR;
     if (_write_enable() != HAL_OK) return -1;
 
@@ -238,6 +242,7 @@ int qspi_erase_block32(uint32_t addr)
 
 int qspi_erase_block64(uint32_t addr)
 {
+    if (!APP_FLASH_WRITABLE) return IF_ERR;
     if (addr >= W25Q_CAPACITY || (addr % W25Q_BLOCK64_SIZE) != 0U) return IF_ERR;
     if (_write_enable() != HAL_OK) return -1;
 
@@ -256,6 +261,7 @@ int qspi_erase_block64(uint32_t addr)
 
 int qspi_erase_chip(void)
 {
+    if (!APP_FLASH_WRITABLE) return IF_ERR;
     if (_write_enable() != HAL_OK) return -1;
 
     QSPI_CommandTypeDef c = {0};
@@ -274,7 +280,7 @@ int qspi_erase_chip(void)
  * 指令=1线, 地址=1线, 数据=4线
  * ═══════════════════════════════════════════════════════════════════ */
 
-int qspi_write_page(uint32_t addr, const uint8_t *data, uint16_t len)
+static int write_page(uint32_t addr, const uint8_t *data, uint16_t len)
 {
     if (len == 0U) return IF_OK;
     if (data == NULL || len > W25Q_PAGE_SIZE || addr >= W25Q_CAPACITY ||
@@ -302,6 +308,22 @@ int qspi_write_page(uint32_t addr, const uint8_t *data, uint16_t len)
     if (qspi_read_data(addr, verify, len) != IF_OK || memcmp(data, verify, len) != 0)
         return IF_ERR;
     return IF_OK;
+}
+
+int qspi_write_page(uint32_t addr, const uint8_t *data, uint16_t len)
+{
+    if (len == 0U) return IF_OK;
+    return APP_FLASH_WRITABLE ? write_page(addr, data, len) : IF_ERR;
+}
+
+int qspi_replace_app_config_record(uint32_t addr, const uint8_t *data, uint32_t len)
+{
+    if (!BOARD_W25_PRESENT || !data || len == 0U || len > W25Q_PAGE_SIZE ||
+        (addr != FLASH_LAYOUT_BOOT_IP_SLOT_A && addr != FLASH_LAYOUT_BOOT_IP_SLOT_B &&
+         addr != FLASH_LAYOUT_VOLTAGE_CAL_SLOT_A && addr != FLASH_LAYOUT_VOLTAGE_CAL_SLOT_B)) return IF_ERR;
+    int rc = erase_sector(addr);
+    if (rc != IF_OK) return rc;
+    return write_page(addr, data, (uint16_t)len);
 }
 
 /* ═══════════════════════════════════════════════════════════════════

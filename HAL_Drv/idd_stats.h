@@ -21,6 +21,9 @@ typedef struct {
     uint32_t failed_count;/* 本窗口已纳入的采样尝试中，此类测量无效的次数。 */
 } idd_metric_stats_t;
 
+/* 向一项统计追加样点；metric 非空，valid 为 0 时只记一次采样失败。 */
+void idd_metric_add(idd_metric_stats_t *metric, int64_t value, int valid);
+
 typedef struct idd_stats {
     idd_stats_state_t state;
     uint32_t started_ms;

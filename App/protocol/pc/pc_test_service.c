@@ -58,7 +58,7 @@ static const pc_rk_test_kind_t *find_test_kind(uint16_t command)
     return NULL;
 }
 
-/* 仅唯一TCP任务读写。断线后仍保存cookie，旧结果不得交给新连接。 */
+/* 唯一TCP任务保存同一台上位机的整轮。FUNC/PARA结果可由重连后的8888领取。 */
 static struct {
     uint32_t cookie;
     uint32_t index;
@@ -66,11 +66,11 @@ static struct {
     const pc_rk_test_kind_t *kind; /* FUNC/PARA静态通道描述；不借用PC包体。 */
     char site_id[16];           /* 受理时固定B2配置的槽位；未配置则使用W25测试标签。 */
     uint8_t active;             /* 包含已经超时但RK仍可能执行的状态。 */
-    uint8_t owner_connected;    /* 只有发起测试的原TCP连接可接收结果。 */
+    uint8_t owner_connected;    /* 业务仍需回PC，普通整轮重连时保留；调试口自管应答。 */
     uint8_t console_func;       /* 只向发起func的调试端交付结果，与8888连接生命周期无关。 */
     uint8_t preparing;          /* 电源/Boot/READY尚未完成，此时绝不向RK下发算法。 */
     uint8_t slt;                /* 1=EDK执行并以RELEASE收尾的SLT，不消费RK算法结果队列。 */
-    uint8_t discarded;          /* 0104/0107/断线后不再交付结果；停止是否完成另行确认。 */
+    uint8_t discarded;          /* 显式停测，或独立SLT/Shmoo被原连接放弃。 */
     uint8_t slt_cancelled;       /* 尚未进入EDK便撤销预约，收尾无需等待EDK RELEASE。 */
     uint8_t slt_off_started, slt_off_done;
     const char *slt_error;      /* 静态错误字符串；收尾失败保留busy，不自动重新断电。 */
@@ -78,14 +78,16 @@ static struct {
     rk_request_t pending;       /* 只保存值，不借用已释放的JSON字符串。 */
     enum { DELIVERY_NONE, DELIVERY_RK, DELIVERY_TRAINING_FAILED } delivery_pending;
     rk_response_t delivery;    /* 固定一份结果副本；内存不足时不再消费后续恢复事件。 */
-    cJSON *timing_parameters;   /* 自有RAM原文副本；发送完成不代表RK已经应用。 */
+    cJSON *timing_parameters;   /* 已识别时序字段的RAM副本，保留原始字符串。 */
     pc_timing_parameters_t timing;
     uint8_t timing_cursor, timing_inflight, configuring;
     uint8_t check_frequency_tx, ready_required, report_prepared;
     uint32_t startup_since_ms;
-    uint32_t accepted_ms;       /* IDD从本条0108受理到0109组包，含准备阶段；uint32毫秒允许回绕。 */
+    uint32_t accepted_ms;       /* IDD从0108受理至领取RK结果，含准备阶段，不含等待重连。 */
+    const char *offline_prepare_reply; /* 离线完成准备后待发的0006，空串为成功，其余为静态错误名。 */
 } s_test;
-static uint8_t s_round_active; /* 仅属于当前TCP连接；算法占用与轮次是否收尾分开记录。 */
+static uint8_t s_round_active; /* 由0106开始，普通FUNC/PARA跨8888连接保留。 */
+static bool s_round_offline;
 static enum {
     CHIP_INFO_WAIT_BOOT, CHIP_INFO_WAIT_POWER_ON, CHIP_INFO_WAIT_LOG, CHIP_INFO_SENDING, CHIP_INFO_SENT
 } s_chip_info_state;
@@ -274,6 +276,7 @@ pc_dispatch_result_t pc_test_round_begin(uint32_t sequence, pc_dispatch_response
     if (set_round_lights(0U, 1) != HAL_OK)
         return operation_response(PC_COMMAND_ROUND_BEGIN, NULL, sequence, "failed", "executionFailed", response);
     s_round_active = 1U;
+    s_round_offline = false;
     s_chip_info_state = CHIP_INFO_WAIT_BOOT;
     rk_ddr_capacity_round_begin();
     return result;
@@ -299,7 +302,7 @@ pc_dispatch_result_t pc_test_round_end(uint32_t failed_mask,
             (void)set_round_lights(0U, 1);
             return operation_response(PC_COMMAND_ROUND_END, NULL, sequence, "failed", error, response);
         }
-    }
+    } else pc_dispatch_discard_result();
     s_round_active = 0U;
     rk_ddr_capacity_round_end(true);
     return stopping ? PC_DISPATCH_NO_RESPONSE : result;
@@ -319,6 +322,22 @@ int pc_test_service_busy(void)
 const cJSON *pc_test_service_timing_parameters(void)
 {
     return s_test.timing_parameters;
+}
+
+/* 仅保留解析成功的时序键；PC附带的扩展对象随请求释放。 */
+static cJSON *copy_timing_parameters(const cJSON *timing)
+{
+    if (!timing) return NULL;
+    cJSON *copy = cJSON_CreateObject();
+    if (!copy) return NULL;
+    for (const cJSON *item = timing->child; item; item = item->next) {
+        if (pc_timing_field_index(item->string) < 0) continue;
+        if (!cJSON_AddStringToObject(copy, item->string, item->valuestring)) {
+            cJSON_Delete(copy);
+            return NULL;
+        }
+    }
+    return copy;
 }
 
 /* 阶段取自当前状态机；仅在等待FUNC结果时读取该令牌的RK进度。 */
@@ -380,7 +399,8 @@ void pc_test_format_status(char *out, size_t capacity)
         const pc_shmoo_axis_t *axis = &s_shmoo.plan.axes[i];
         uint64_t points = (axis->max - axis->min) / axis->step + 1U;
         count = count > UINT64_MAX / points ? 0U : count * points;
-        coordinates[i] = trace_u64(axis->current, values[i]);
+        int64_t value = pc_shmoo_axis_value(axis);
+        coordinates[i] = value < 0 ? "-1" : trace_u64((uint64_t)value, values[i]);
     }
     (void)snprintf(out + n, capacity - (size_t)n, " completedPoints=%s/%s x=%s y=%s%s%s\r\n",
                    trace_u64(s_shmoo.completed_points, completed),
@@ -407,6 +427,8 @@ static const char *queue_test(const rk_request_t *request, int collect_measureme
 #if defined(B1_RK_UART)
     const rk_command_descriptor_t *descriptor = rk_command_find_by_id(request->command_id);
     int functional = collect_measurements && descriptor != NULL && descriptor->category == RK_COMMAND_CATEGORY_FUNCTIONAL;
+    /* 在开启统计或投递前固定本项系数，也覆盖调试口 func 和 PARA 进入命令。 */
+    monitor_voltage_cal_freeze(1);
     if (functional) {
         int measuring = monitor_idd_start(INT32_MAX, 1U);
         if (measuring != IF_OK) return measuring == IF_TIMEOUT ? "busy" : "notReady";
@@ -505,7 +527,7 @@ pc_dispatch_result_t pc_test_service_start(uint16_t request_command, const pc_te
     int result = status_response(request_command, sequence, start->algorithm_index, NULL, response);
     if (result != PC_DISPATCH_RESPONSE_READY) return result;
     /* 先复制再产生任何硬件/队列副作用；输入JSON返回后会释放，不能保存借用指针。 */
-    cJSON *timing = start->timing_parameters ? cJSON_Duplicate(start->timing_parameters, 1) : NULL;
+    cJSON *timing = copy_timing_parameters(start->timing_parameters);
     if (start->timing_parameters && !timing) return PC_DISPATCH_ERROR;
     uint32_t accepted_ms = HAL_GetTick();
     uint32_t cookie = s_test.cookie + 1U;
@@ -623,6 +645,10 @@ pc_dispatch_result_t pc_test_shmoo_start(const cJSON *root, uint32_t sequence,
         error ? "failed" : "accepted", error, response);
     if (error || ready != PC_DISPATCH_RESPONSE_READY) return ready;
 
+#if defined(B1_RK_UART)
+    /* 扫描点之间也保持冻结，避免用极限电压进行板级标定。 */
+    monitor_voltage_cal_freeze(1);
+#endif
     error = start_shmoo_point();
     if (error) return operation_response(PC_COMMAND_SHMOO_START, NULL, sequence, "failed", error, response);
     s_test.kind = &s_shmoo_kind;
@@ -714,7 +740,7 @@ pc_dispatch_result_t pc_test_slt_start(const pc_test_start_view_t *start,
         return slt_status_response(sequence, "failed", "flashError", response);
     int result = slt_status_response(sequence, "accepted", NULL, response);
     if (result != PC_DISPATCH_RESPONSE_READY) return result;
-    cJSON *timing = start->timing_parameters ? cJSON_Duplicate(start->timing_parameters, 1) : NULL;
+    cJSON *timing = copy_timing_parameters(start->timing_parameters);
     if (start->timing_parameters && !timing) return PC_DISPATCH_ERROR;
     uint32_t cookie = s_test.cookie + 1U;
     if (!cookie) ++cookie;
@@ -734,6 +760,9 @@ pc_dispatch_result_t pc_test_slt_start(const pc_test_start_view_t *start,
         cJSON_Delete(timing);
         return slt_status_response(sequence, "failed", "busy", response);
     }
+#if defined(B1_RK_UART)
+    monitor_voltage_cal_freeze(1);
+#endif
     const char *error = pc_power_service_start(PC_POWER_PREPARE_SLT, &target, start->reboot);
     if (error) {
         (void)handoff_slt_cancel(cookie);
@@ -827,7 +856,12 @@ static int preparation_failed(const char *error, uint32_t sequence, pc_dispatch_
         s_test.active = !s_test.slt_cancelled;
     }
     s_test.preparing = s_test.configuring = s_test.timing_inflight = 0U;
-    if (!s_test.owner_connected || s_test.discarded || !response) return 0;
+    if (!s_test.owner_connected || s_test.discarded) return 0;
+    if (!response) {
+        s_test.offline_prepare_reply = error;
+        s_test.active = 1U;
+        return 0;
+    }
     return s_test.slt ? slt_status_response(sequence, "failed", error, response) :
         status_response(s_test.kind->start_command, sequence, s_test.index, error, response);
 }
@@ -853,6 +887,8 @@ static int poll_preparation(uint32_t sequence, pc_dispatch_response_t *response)
                 return poll_shmoo(sequence, response);
             }
             if (s_test.kind != &s_shmoo_kind) {
+                s_test.delivery.result.elapsed_ms = s_test.kind->category == RK_COMMAND_CATEGORY_PARAMETRIC
+                    ? (uint32_t)(HAL_GetTick() - s_test.accepted_ms) : 0U;
                 s_test.delivery_pending = DELIVERY_TRAINING_FAILED;
                 return 0;
             }
@@ -922,12 +958,12 @@ static int poll_preparation(uint32_t sequence, pc_dispatch_response_t *response)
     }
     /* 回读结束后再开启FUNC采样窗口或允许SLT进入后级。 */
     if (rk_timing_readback_busy()) return 0;
-    /* 首项须等完整010D交给原连接的发送缓冲；准备电源、频率和普通时序可先行。 */
+    /* 首项须等完整010D入TCP队列；离线期间可以先准备电源、频率和普通时序。 */
     if (s_shmoo.phase != SHMOO_EXECUTING && s_chip_info_state != CHIP_INFO_SENT) return 0;
     s_test.check_frequency_tx = 0U;
     int report = s_test.slt || s_test.report_prepared;
     int result = 0;
-    if (report) {
+    if (report && response) {
         result = s_test.slt ? slt_status_response(sequence, "completed", NULL, response) :
             command_status_response(s_test.kind->start_command, sequence, s_test.index, "completed", NULL, response);
         if (result != PC_DISPATCH_RESPONSE_READY) {
@@ -942,6 +978,7 @@ static int poll_preparation(uint32_t sequence, pc_dispatch_response_t *response)
     if (s_test.slt && !handoff_slt_prepared(s_test.cookie)) {
         return preparation_failed("notReady", sequence, response);
     }
+    if (report && !response) s_test.offline_prepare_reply = "";
     s_test.configuring = 0U;
     return result;
 }
@@ -965,6 +1002,11 @@ static const char *begin_stop(stop_owner_t owner)
     }
     const char *error = pc_power_service_stop();
     if (error && owner != STOP_FOR_SITE) return error;
+#if defined(B1_RK_UART)
+    monitor_voltage_cal_freeze(1);
+#endif
+    pc_dispatch_discard_result();
+    s_test.offline_prepare_reply = NULL;
     discard_shmoo();
     if (s_test.console_func) finish_console_func("stopped");
     else if (s_test.active && !s_test.discarded)
@@ -1056,6 +1098,12 @@ static const char *rk_result_error(rk_response_status_t status)
 
 int pc_test_service_poll(uint32_t sequence, pc_dispatch_response_t *response)
 {
+#if defined(B1_RK_UART)
+    /* 空闲和普通冷启动准备可积累样本。停机、断线待回收和 Shmoo 各点沿用原档。 */
+    if (!s_stop.active && s_shmoo.phase == SHMOO_IDLE &&
+        (!s_test.active || (s_test.preparing && !s_test.slt && !s_test.discarded)))
+        monitor_voltage_cal_freeze(0);
+#endif
     /* 即使有连接且response=NULL也须推进停止；最终应答仍只由next_response领取。 */
     if (s_stop.active) return poll_stop(sequence, response);
     /* OFF停留和Boot设置已完成，下一阶段才真正上电；此时绑定0x35，排除旧启动的迟到查询。 */
@@ -1064,8 +1112,19 @@ int pc_test_service_poll(uint32_t sequence, pc_dispatch_response_t *response)
         rk_link_frequency_begin(s_test.cookie, s_test.timing.frequency);
         s_test.check_frequency_tx = 1U;
     }
+    if (response) s_round_offline = false;
     if (poll_chip_info(sequence, response)) return PC_DISPATCH_RESPONSE_READY;
-    if (s_test.owner_connected && response == NULL) return 0;
+    if (s_test.owner_connected && !response && (!s_round_offline || !s_round_active || s_test.slt)) return 0;
+    if (s_test.offline_prepare_reply && response) {
+        const char *error = s_test.offline_prepare_reply;
+        int ready = command_status_response(s_test.kind->start_command, sequence, s_test.index,
+            *error ? "failed" : "completed", *error ? error : NULL, response);
+        if (ready == PC_DISPATCH_RESPONSE_READY) {
+            if (*error) s_test.active = s_test.owner_connected = 0U;
+            s_test.offline_prepare_reply = NULL;
+        }
+        return ready;
+    }
     if (s_shmoo.phase != SHMOO_IDLE && s_shmoo.phase != SHMOO_EXECUTING)
         return poll_shmoo(sequence, response);
     if (s_test.preparing || s_test.configuring) {
@@ -1128,12 +1187,11 @@ int pc_test_service_poll(uint32_t sequence, pc_dispatch_response_t *response)
             release_delivery();
             continue;
         }
+        if (!response) return 0; /* 已冻结测量值与耗时，重连后用新连接的序号组包。 */
         int ready;
         if (s_test.delivery_pending == DELIVERY_TRAINING_FAILED) {
-            uint32_t elapsed_ms = s_test.kind->category == RK_COMMAND_CATEGORY_PARAMETRIC
-                ? (uint32_t)(HAL_GetTick() - s_test.accepted_ms) : 0U;
             cJSON *body = pc_ddr_training_failed_result_create(s_test.kind->algorithm_type,
-                s_test.name, s_test.index, s_test.site_id, elapsed_ms);
+                s_test.name, s_test.index, s_test.site_id, result.result.elapsed_ms);
             ready = pack(s_test.kind->result_command, sequence, body, response);
             cJSON_Delete(body);
         } else if (result.status == RK_RESPONSE_COMPLETE) {
@@ -1147,10 +1205,8 @@ int pc_test_service_poll(uint32_t sequence, pc_dispatch_response_t *response)
             }
             /* 一包包含同一B1的两颗结果，共用siteId、耗时和三轨测量均只出现一次。 */
             int idd = s_test.kind->category == RK_COMMAND_CATEGORY_PARAMETRIC;
-            uint64_t elapsed_ms = idd ? (uint32_t)(HAL_GetTick() - s_test.accepted_ms)
-                                      : result.result.elapsed_ms;
             cJSON *body = pc_algorithm_result_create(s_test.kind->algorithm_type, s_test.name, s_test.index,
-                s_test.site_id, elapsed_ms, dies);
+                s_test.site_id, result.result.elapsed_ms, dies);
             int measurement_ok = body != NULL;
             if (body != NULL && idd) measurement_ok = pc_test_add_measurement(body, &result.measurement);
 #if defined(ENABLE_V2_POWER_SIMULATION) && ENABLE_V2_POWER_SIMULATION
@@ -1158,7 +1214,7 @@ int pc_test_service_poll(uint32_t sequence, pc_dispatch_response_t *response)
 #elif defined(B1_RK_UART)
             else if (body != NULL) {
                 idd_stats_t stats;
-                measurement_ok = monitor_idd_get(&stats) && pc_test_add_measurement(body, &stats);
+                measurement_ok = monitor_func_result_get(&stats) && pc_test_add_measurement(body, &stats);
             }
 #endif
             if (!measurement_ok) {
@@ -1173,7 +1229,7 @@ int pc_test_service_poll(uint32_t sequence, pc_dispatch_response_t *response)
                 s_shmoo.phase = SHMOO_IDLE;
         }
         if (ready != PC_DISPATCH_RESPONSE_READY) return 0;
-        /* 只承诺组包成功；TCP发送失败仍按断线规则处理，不跨连接重发旧结果。 */
+        /* 业务结果交给分发层，后者保存0105/0109直到TCP确认。 */
         release_delivery();
         return ready;
     }
@@ -1183,6 +1239,13 @@ void pc_test_service_disconnected(void)
 {
     s_stop.replies &= STOP_FOR_CONSOLE; /* 8888断线只取消PC应答；调试口仍等下电终态。 */
     if (s_test.console_func) return;
+    if (s_round_active && !s_stop.active && !(s_test.active && s_test.slt)) {
+        s_round_offline = true;
+        /* 已组包但尚未完整入队的010D须用新连接重新组包；容量快照已冻结。 */
+        if (s_chip_info_state == CHIP_INFO_SENDING) s_chip_info_state = CHIP_INFO_WAIT_LOG;
+        return;
+    }
+    s_round_offline = false;
     if (s_test.active && !s_test.discarded && !s_test.slt) pc_trace_discard(s_test.cookie, "disconnect");
     if (!slt_keeps_boot_frequency()) rk_link_frequency_end(s_test.cookie);
     if (s_round_active) {

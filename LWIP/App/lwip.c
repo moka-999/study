@@ -30,6 +30,7 @@
 
 /* USER CODE BEGIN 0 */
 #include "board_network_config.h"
+#include "network_config.h"
 /* USER CODE END 0 */
 /* Private function prototypes -----------------------------------------------*/
 static void ethernet_link_status_updated(struct netif *netif);
@@ -83,6 +84,7 @@ void MX_LWIP_Init(void)
     return;
   }
   memcpy(IP_ADDRESS, &ipaddr.addr, sizeof(IP_ADDRESS));
+  network_config_load_boot_ip(IP_ADDRESS);
   memcpy(GATEWAY_ADDRESS, IP_ADDRESS, sizeof(GATEWAY_ADDRESS) - 1U);
 /* USER CODE END IP_ADDRESSES */
 

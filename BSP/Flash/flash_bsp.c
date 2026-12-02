@@ -4,6 +4,7 @@
  * ============================================================================
  */
 #include "flash_bsp.h"
+#include "flash_layout.h"
 #include "board_storage_config.h"
 #include "qspi_hw.h"
 #include "FreeRTOS.h"
@@ -34,6 +35,10 @@ int flash_transaction_begin(uint32_t timeout_ms)
     if (!s_initialized) {
         if (flash_if.init(&flash_if) != IF_OK) { flash_transaction_end(); return -1; }
         s_initialized = 1;
+    } else if (qspi_wait_busy(timeout_ms) != IF_OK) {
+        /* 上一次写超时后，器件仍可能正在擦除；空闲前读到的字节不能用来选择旧副本。 */
+        flash_transaction_end();
+        return -1;
     }
     return 0;
 }
@@ -41,6 +46,57 @@ int flash_transaction_begin(uint32_t timeout_ms)
 void flash_transaction_end(void)
 {
     (void)xSemaphoreGive(s_transaction_lock);
+}
+
+int board_boot_ip_load(uint8_t octets[4])
+{
+    if (!octets) return FLASH_STORE_ERR_PARAM;
+    if (!BOARD_W25_PRESENT) return FLASH_STORE_ERR_NOT_FOUND;
+    if (flash_transaction_begin(1000U) != 0) return FLASH_STORE_ERR_IO;
+    int rc = boot_ip_record_load(&flash_if, octets);
+    flash_transaction_end();
+    return rc;
+}
+
+/* 此适配器仅供启动地址和校准记录使用；底层仅接受四个专用扇区的首地址。 */
+static int app_config_write(flash_if_t *flash, uint32_t address,
+                            const uint8_t *data, uint32_t length)
+{
+    (void)flash;
+    return qspi_replace_app_config_record(address, data, length);
+}
+
+int board_boot_ip_save(const uint8_t octets[4])
+{
+    if (!octets) return FLASH_STORE_ERR_PARAM;
+    if (!BOARD_W25_PRESENT) return FLASH_STORE_ERR_UNSUPPORTED;
+    if (flash_transaction_begin(1000U) != 0) return FLASH_STORE_ERR_IO;
+    flash_if_t boot_ip_flash = flash_if;
+    boot_ip_flash.write = app_config_write;
+    int rc = boot_ip_record_save(&boot_ip_flash, octets);
+    flash_transaction_end();
+    return rc;
+}
+
+int board_voltage_cal_load(uint8_t *valid_mask, uint8_t *gain_mask)
+{
+    if (!valid_mask || !gain_mask) return FLASH_STORE_ERR_PARAM;
+    if (!BOARD_W25_PRESENT) return FLASH_STORE_ERR_NOT_FOUND;
+    if (flash_transaction_begin(1000U) != 0) return FLASH_STORE_ERR_IO;
+    int rc = voltage_cal_record_load(&flash_if, valid_mask, gain_mask);
+    flash_transaction_end();
+    return rc;
+}
+
+int board_voltage_cal_save(uint8_t valid_mask, uint8_t gain_mask)
+{
+    if (!BOARD_W25_PRESENT) return FLASH_STORE_ERR_UNSUPPORTED;
+    if (flash_transaction_begin(1000U) != 0) return FLASH_STORE_ERR_IO;
+    flash_if_t config_flash = flash_if;
+    config_flash.write = app_config_write;
+    int rc = voltage_cal_record_save(&config_flash, valid_mask, gain_mask);
+    flash_transaction_end();
+    return rc;
 }
 
 #if APP_FLASH_WRITABLE

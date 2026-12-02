@@ -20,4 +20,16 @@ int flash_transaction_begin(uint32_t timeout_ms);
 /** 仅由成功begin的任务调用；保护完整load/修改/save，不只是单次总线读写。 */
 void flash_transaction_end(void);
 
+/* 任务上下文读取/保存下次启动的 IPv4，octets 按网络顺序。
+ * 返回 flash_layout.h 的状态值，0 表示成功；无 W25 时读为未配置、写为不支持。
+ * 共用 FRU 事务锁，保存仅允许启动地址双副本，无需调用者再次加锁。 */
+int board_boot_ip_load(uint8_t octets[4]);
+int board_boot_ip_save(const uint8_t octets[4]);
+
+/* 任务上下文读写三路校准掩码，与 FRU、IP 共用事务锁。bit0/1/2 为 VDD1/VDD2/VDDQ。
+ * valid 的置位轨已确认，其 gain 位为 0/1 对应 1.000/1.010。返回 FLASH_STORE_OK 才更新输出。
+ * 空器件/空记录读取为 NOT_FOUND；无 W25 时保存返回 UNSUPPORTED。 */
+int board_voltage_cal_load(uint8_t *valid_mask, uint8_t *gain_mask);
+int board_voltage_cal_save(uint8_t valid_mask, uint8_t gain_mask);
+
 #endif

@@ -39,6 +39,12 @@
 #define FLASH_LAYOUT_VERSION_SLOT_B         0x00001000UL
 #define FLASH_LAYOUT_FRU_SLOT_A             0x00002000UL
 #define FLASH_LAYOUT_FRU_SLOT_B             0x00003000UL
+/* VDD1、VDD2、VDDQ 的自动补偿档位，与启动地址和 FRU 分开擦除。 */
+#define FLASH_LAYOUT_VOLTAGE_CAL_SLOT_A     0x0000C000UL
+#define FLASH_LAYOUT_VOLTAGE_CAL_SLOT_B     0x0000D000UL
+/* 启动地址双副本，使用元数据区末尾两个独立扇区，避开原启动管理日志。 */
+#define FLASH_LAYOUT_BOOT_IP_SLOT_A         0x0000E000UL
+#define FLASH_LAYOUT_BOOT_IP_SLOT_B         0x0000F000UL
 
 /* 保留原地址，不重新分配或自动清除其中已有内容。 */
 #define FLASH_LAYOUT_RESERVED_FIRMWARE_BASE 0x00010000UL
@@ -65,6 +71,8 @@
 typedef enum {
     FLASH_RECORD_TYPE_FIRMWARE_VERSION = 1,
     FLASH_RECORD_TYPE_FRU              = 2,
+    FLASH_RECORD_TYPE_BOOT_IP          = 3,
+    FLASH_RECORD_TYPE_VOLTAGE_CAL      = 4,
 } flash_record_type_t;
 
 /*
@@ -170,6 +178,15 @@ int fru_info_load(flash_if_t *flash, fru_info_t *fru, uint32_t *generation);
 int fru_info_save(flash_if_t *flash, const fru_info_t *fru,
                   uint32_t *generation);
 
+/* 仅处理启动 IPv4 记录。四字节按网络顺序排列，成功才修改输出；
+ * 底层读写/回读错误使用 flash_store_status_t，调用方须独占事务。 */
+int boot_ip_record_load(flash_if_t *flash, uint8_t octets[4]);
+int boot_ip_record_save(flash_if_t *flash, const uint8_t octets[4]);
+
+/* bit0/1/2 对应 VDD1/VDD2/VDDQ。valid=1 表示已确定档位，相应 gain=1 代表乘 1.010。 */
+int voltage_cal_record_load(flash_if_t *flash, uint8_t *valid_mask, uint8_t *gain_mask);
+int voltage_cal_record_save(flash_if_t *flash, uint8_t valid_mask, uint8_t gain_mask);
+
 /*
  * 仅供持久化格式升级使用：读取旧160字节或B1旧192字节FRU v1，
  * 按generation选择最新有效副本并转换为RAM中的v2结构，不写Flash。
@@ -182,6 +199,12 @@ int fru_info_load_legacy_v1(flash_if_t *flash, fru_info_t *fru,
 uint32_t flash_crc32(const uint8_t *data, uint32_t length);
 
 _Static_assert(sizeof(flash_record_header_t) == 32U, "flash record header size changed");
+_Static_assert(FLASH_LAYOUT_VOLTAGE_CAL_SLOT_A + FLASH_LAYOUT_SECTOR_SIZE == FLASH_LAYOUT_VOLTAGE_CAL_SLOT_B &&
+               FLASH_LAYOUT_VOLTAGE_CAL_SLOT_B + FLASH_LAYOUT_SECTOR_SIZE == FLASH_LAYOUT_BOOT_IP_SLOT_A,
+               "两个校准扇区必须独立并紧邻启动地址记录");
+_Static_assert(FLASH_LAYOUT_BOOT_IP_SLOT_A + FLASH_LAYOUT_SECTOR_SIZE == FLASH_LAYOUT_BOOT_IP_SLOT_B &&
+               FLASH_LAYOUT_BOOT_IP_SLOT_B + FLASH_LAYOUT_SECTOR_SIZE == FLASH_LAYOUT_METADATA_SIZE,
+               "启动地址必须独占元数据末尾的两个扇区");
 _Static_assert(sizeof(firmware_version_info_t) == 76U, "firmware version layout changed");
 _Static_assert(sizeof(fru_info_t) == 224U, "FRU v2 layout changed");
 /* 持久化ABI不能只看总长；锁定新字段与保留区的实际偏移。 */

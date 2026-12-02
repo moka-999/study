@@ -4,7 +4,7 @@
 
 /*
  * 心跳方向固定：PC(Client)发送0x0002，MCU(Server)回复0x0001。
- * 两端JSON包体都必须是空对象{}；MCU响应使用本连接自己的发送Seq。
+ * 请求没有必填字段，附加字段会被忽略。响应为{}，使用本连接自己的发送Seq。
  * PC若反向发送0x0001，MCU返回0x0006/invalidDirection，不因方向错误断连。
  */
 #define PC_COMMAND_SERVER_HEARTBEAT   0x0001U
