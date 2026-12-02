@@ -420,7 +420,8 @@ void StartMonitorTask(void *argument)
                     if (result != 0) {
                         if (result > 0) {
                             voltage_ms = begin_ms;
-                            monitor_cal_apply_ad(&snapshot, begin_ms, last_adc_ms);
+                            monitor_cal_apply_ad(&snapshot, begin_ms, last_adc_ms,
+                                                 ddr_power_nominal_targets());
                         } else {
                             monitor_cal_reset_candidates();
                         }

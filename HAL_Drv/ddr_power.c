@@ -244,6 +244,12 @@ uint16_t ddr_power_get_mv(uint8_t rail)
     return _mv[rail];
 }
 
+const uint16_t *ddr_power_nominal_targets(void)
+{
+    const uint16_t *nominal = _nominal_mv[_memory_type];
+    return memcmp(_mv, nominal, sizeof(_mv)) == 0 ? nominal : NULL;
+}
+
 ddr_memory_type_t ddr_power_get_memory_type(void)
 {
     return _memory_type;

@@ -9,6 +9,8 @@
 #include "main.h"
 #include "board_identity.h"
 #include "monitor_task.h"
+#include "monitor_voltage_cal.h"
+#include "voltage_cal_gain.h"
 #include "uart_router.h"
 #include "b2_spi.h"
 #include "b2_task.h"
@@ -219,11 +221,17 @@ static void build_report(uint32_t now)
                   (unsigned long)cal->filter, (unsigned long)cal->error_enable,
                   cal->status, (unsigned long)cal->error);
     if (monitor_get_latest(&snapshot)) {
-        report_append("[AD gain 1/2/Q] %s %s %s confirmed=0x%02X saved=0x%02X storage=%d\r\n",
-                      (snapshot.cal_gain_mask & 1U) ? "1.010" : "1.000",
-                      (snapshot.cal_gain_mask & 2U) ? "1.010" : "1.000",
-                      (snapshot.cal_gain_mask & 4U) ? "1.010" : "1.000",
+        report_append("[AD gain 1/2/Q]");
+        for (unsigned i = 0; i < VOLTAGE_CAL_RAILS; ++i) {
+            unsigned gain = snapshot.cal_gain[i];
+            report_append(" %u.%04u", gain / VOLTAGE_CAL_GAIN_ONE, gain % VOLTAGE_CAL_GAIN_ONE);
+        }
+        report_append(" confirmed=0x%02X saved=0x%02X storage=%d\r\n",
                       snapshot.cal_valid_mask, snapshot.cal_saved_mask, snapshot.cal_storage_status);
+        report_append("[AD cal 1/2/Q] %s %s %s\r\n",
+                      monitor_cal_reason_name(snapshot.cal_reason[0]),
+                      monitor_cal_reason_name(snapshot.cal_reason[1]),
+                      monitor_cal_reason_name(snapshot.cal_reason[2]));
         report_append("[sample] ageMs=%lu valid=0x%02X (V=1 I=2 TPS=4)\r\n",
                       (unsigned long)(HAL_GetTick() - snapshot.timestamp_ms), snapshot.memory.valid_mask);
         if ((snapshot.memory.valid_mask & MEMORY_MONITOR_VALID_VOLTAGE) != 0U) {

@@ -10,6 +10,7 @@
 #ifndef __FLASH_BSP_H
 #define __FLASH_BSP_H
 #include "hal_if.h"
+#include "voltage_cal_gain.h"
 
 extern flash_if_t flash_if;
 
@@ -26,10 +27,10 @@ void flash_transaction_end(void);
 int board_boot_ip_load(uint8_t octets[4]);
 int board_boot_ip_save(const uint8_t octets[4]);
 
-/* 任务上下文读写三路校准掩码，与 FRU、IP 共用事务锁。bit0/1/2 为 VDD1/VDD2/VDDQ。
- * valid 的置位轨已确认，其 gain 位为 0/1 对应 1.000/1.010。返回 FLASH_STORE_OK 才更新输出。
+/* 任务上下文读写三路万分比校准系数，与 FRU、IP 共用事务锁。bit0/1/2 为 VDD1/VDD2/VDDQ。
+ * valid 的置位轨已确认，未确认轨使用 10000。返回 FLASH_STORE_OK 才更新输出。
  * 空器件/空记录读取为 NOT_FOUND；无 W25 时保存返回 UNSUPPORTED。 */
-int board_voltage_cal_load(uint8_t *valid_mask, uint8_t *gain_mask);
-int board_voltage_cal_save(uint8_t valid_mask, uint8_t gain_mask);
+int board_voltage_cal_load(uint8_t *valid_mask, uint16_t gains[VOLTAGE_CAL_RAILS]);
+int board_voltage_cal_save(uint8_t valid_mask, const uint16_t gains[VOLTAGE_CAL_RAILS]);
 
 #endif

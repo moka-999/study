@@ -2,8 +2,10 @@
 #ifndef BOARD_ADC_CONFIG_H
 #define BOARD_ADC_CONFIG_H
 
-/* 以 PAC 为参考，连续独立 AD 三轨扫描均满足以下 mV 判据后才锁定对应轨。 */
-#define BOARD_AD_CAL_SCANS              4U
+/* 各轨在标称供电下取奇数个独立扫描的比值中位数，再用后续扫描验证。 */
+#define BOARD_AD_CAL_LEARN_SCANS        5U
+#define BOARD_AD_CAL_VERIFY_SCANS       3U
+#define BOARD_AD_CAL_NOMINAL_PERCENT    5U
 #define BOARD_AD_CAL_STABLE_SPAN_MV     4
 #define BOARD_AD_CAL_MAX_RESIDUAL_MV    6
 #define BOARD_AD_CAL_MIN_ADVANTAGE_MV   2

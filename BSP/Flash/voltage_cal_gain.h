@@ -1,0 +1,10 @@
+#ifndef VOLTAGE_CAL_GAIN_H
+#define VOLTAGE_CAL_GAIN_H
+
+/* 系数为实际增益的万分数；下标 0/1/2 依次对应 VDD1、VDD2、VDDQ。 */
+#define VOLTAGE_CAL_RAILS    3U
+#define VOLTAGE_CAL_GAIN_ONE 10000U
+#define VOLTAGE_CAL_GAIN_MIN 9700U
+#define VOLTAGE_CAL_GAIN_MAX 10300U
+
+#endif

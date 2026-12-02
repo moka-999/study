@@ -40,9 +40,11 @@ RK 模式除退出命令外，输入全部交给 RK，包括 `status`、方向�
 
 ## 日志和资源边界
 
-`status` 的 `[AD raw 1/2/Q mV]`、`[VDD1/2/Q mV]` 和 `[PAC VBUS 1/2/Q mV]` 依次是 AD 原始读数、应用本板档位后的 AD 读数和 PAC 对照读数。在 `[AD gain 1/2/Q]` 中，`confirmed` 表示已选档的轨，`saved` 表示 W25 已保存的轨；位 0、1、2 分别对应 VDD1、VDD2、VDDQ。例如 `confirmed=0x07 saved=0x07` 表示三路都已确认并保存。尚未确认的轨暂用 1.000。
+`status` 的 `[AD raw 1/2/Q mV]`、`[VDD1/2/Q mV]` 和 `[PAC VBUS 1/2/Q mV]` 依次显示 AD 原始读数、应用校准系数后的读数和 PAC 对照读数。`[AD gain 1/2/Q]` 按 VDD1、VDD2、VDDQ 顺序显示四位小数的系数。`confirmed` 和 `saved` 分别表示已验证和已保存到 W25 的轨，位 0、1、2 对应这三路。`confirmed=0x07 saved=0x07` 表示三路均已验证并保存。未确认的轨使用 1.0000。
 
-每路默认要求连续 4 次完整 AD 扫描得到同一档，窗口内 AD 和 PAC 的波动范围各不超过 4 mV，胜出档与 PAC 的差不超过 6 mV，且比另一档至少接近 2 mV。阈值在 `Core/Inc/board_adc_config.h`。上电后直接进入测试或读数波动时可能暂时无法选档，空闲且稳定后会继续。若开机读 W25 遇到 I/O 错误（`storage=-2`），本次启动沿用 1.000，复位后重新读取。
+标称电压下，每路独立采集 5 组稳态 PAC/AD 比值，取中位数作为候选系数，接受范围为 0.9700～1.0300。5 组中若多数原始读数与 PAC 相差不超过 6 mV，则优先验证 1.0000。再用后续 3 组验证，每组修正后的残差都须在 6 mV 内。采用非单位系数时，每组原始误差还须超过 6 mV，且修正后至少改善 2 mV。窗口内 AD 和 PAC 的极差各不超过 4 mV。阈值见 `Core/Inc/board_adc_config.h` 和 `BSP/Flash/voltage_cal_gain.h`。
+
+`[AD cal 1/2/Q]` 显示各轨的状态。例如 `collecting`、`verifying` 表示采样和验证，`nonNominal`、`unstable`、`outOfRange` 分别表示偏离标称、采样不稳和比值超界。FUNC/PARA 执行期间及整段 Shmoo 冻结学习，测试直接使用已确认系数。旧版 W25 中已确认的 1.000/1.010 系数继续使用，尚未确认的轨在标称稳态下学习。若启动时读取 W25 遇到 I/O 错误（`storage=-2`），本次启动沿用 1.0000，复位后重新读取。
 
 - 沿用现有时间戳、PC/RK 命令、TLV、结果、电源阶段和 SLT 日志。心跳/电流查询仍只累计计数，不逐包刷屏。PC `recvFailed` 另打印即时 lwIP errno 和对端地址。
 - 网络初始化完成且客户端连接后才有网络日志；不回放启动前或断线期间的记录。电脑负责保存文件，MCU 不写 Flash。

@@ -73,43 +73,68 @@ int main(void)
     assert(boot_ip_record_save(&flash, first) == FLASH_STORE_ERR_UNSUPPORTED && writes == before);
     puts("PASS: boot IP A/B storage, every torn write, CRC, readback, I/O, duplicate and future format");
 
-    /* 先存已选两路，再补第三路；每个写入截断点均应恢复前一版系数。 */
-    uint8_t valid = 99U, gain = 99U;
+    /* 从空记录和原固件的六字节 v1 载荷起步，覆盖迁移断电及部分已确认轨。 */
+    uint8_t valid = 99U;
+    uint16_t gains[VOLTAGE_CAL_RAILS] = {99U};
+    const uint16_t partial[] = {10000U, 10100U, 10000U};
+    const uint16_t learned[] = {9874U, 10100U, 9985U};
     uint32_t ip_crc = flash_crc32(sectors[3], FLASH_LAYOUT_SECTOR_SIZE);
-    assert(voltage_cal_record_load(&flash, &valid, &gain) == FLASH_STORE_ERR_NOT_FOUND);
-    assert(valid == 99U && gain == 99U);
-    assert(voltage_cal_record_save(&flash, 8U, 0U) == FLASH_STORE_ERR_PARAM);
-    assert(voltage_cal_record_save(&flash, 3U, 4U) == FLASH_STORE_ERR_PARAM);
-    assert(voltage_cal_record_save(&flash, 3U, 2U) == FLASH_STORE_OK);
+    assert(voltage_cal_record_load(&flash, &valid, gains) == FLASH_STORE_ERR_NOT_FOUND);
+    assert(valid == 99U && gains[0] == 99U);
+    assert(voltage_cal_record_save(&flash, 8U, partial) == FLASH_STORE_ERR_PARAM);
+    assert(voltage_cal_record_save(&flash, 1U, partial) == FLASH_STORE_ERR_PARAM);
+    assert(voltage_cal_record_save(&flash, 7U, (uint16_t[]){9699U, 10000U, 10000U}) == FLASH_STORE_ERR_PARAM);
+    assert(voltage_cal_record_save(&flash, 7U, (uint16_t[]){10000U, 10000U, 10301U}) == FLASH_STORE_ERR_PARAM);
+    const uint8_t old_payload[] = {1U, 0U, 6U, 0U, 3U, 2U};
+    flash_record_header_t old;
+    memset(&old, 0xFF, sizeof(old));
+    old.magic = FLASH_RECORD_MAGIC;
+    old.format_version = FLASH_RECORD_FORMAT_VERSION;
+    old.record_type = FLASH_RECORD_TYPE_VOLTAGE_CAL;
+    old.generation = 42U;
+    old.payload_length = sizeof(old_payload);
+    old.payload_crc32 = flash_crc32(old_payload, sizeof(old_payload));
+    old.header_crc32 = flash_crc32((uint8_t *)&old, offsetof(flash_record_header_t, header_crc32));
+    memcpy(sectors[0], &old, sizeof(old));
+    memcpy(sectors[0] + sizeof(old), old_payload, sizeof(old_payload));
+    assert(voltage_cal_record_load(&flash, &valid, gains) == FLASH_STORE_OK && valid == 3U);
+    assert(memcmp(gains, partial, sizeof(gains)) == 0);
     before = writes;
-    assert(voltage_cal_record_save(&flash, 3U, 2U) == FLASH_STORE_OK && writes == before);
-    for (cut_after = 0U; cut_after < total_record_length; ++cut_after) {
-        assert(voltage_cal_record_save(&flash, 7U, 6U) == FLASH_STORE_ERR_IO);
-        assert(voltage_cal_record_load(&flash, &valid, &gain) == FLASH_STORE_OK && valid == 3U && gain == 2U);
+    assert(voltage_cal_record_save(&flash, 3U, partial) == FLASH_STORE_OK && writes == before);
+    for (cut_after = 0U; cut_after < sizeof(old) + 12U; ++cut_after) {
+        assert(voltage_cal_record_save(&flash, 7U, learned) == FLASH_STORE_ERR_IO);
+        assert(voltage_cal_record_load(&flash, &valid, gains) == FLASH_STORE_OK && valid == 3U);
+        assert(memcmp(gains, partial, sizeof(gains)) == 0);
     }
     cut_after = UINT32_MAX;
     damage_after_write = 1;
-    assert(voltage_cal_record_save(&flash, 7U, 6U) == FLASH_STORE_ERR_VERIFY);
+    assert(voltage_cal_record_save(&flash, 7U, learned) == FLASH_STORE_ERR_VERIFY);
     damage_after_write = 0;
-    assert(voltage_cal_record_save(&flash, 7U, 6U) == FLASH_STORE_OK);
-    assert(voltage_cal_record_load(&flash, &valid, &gain) == FLASH_STORE_OK && valid == 7U && gain == 6U);
+    assert(voltage_cal_record_save(&flash, 7U, learned) == FLASH_STORE_OK);
+    assert(voltage_cal_record_load(&flash, &valid, gains) == FLASH_STORE_OK && valid == 7U);
+    assert(memcmp(gains, learned, sizeof(gains)) == 0);
     before = writes;
+    assert(voltage_cal_record_save(&flash, 7U, learned) == FLASH_STORE_OK && writes == before);
     fail_read_slot = 1;
-    assert(voltage_cal_record_save(&flash, 3U, 2U) == FLASH_STORE_ERR_IO && writes == before);
+    assert(voltage_cal_record_save(&flash, 3U, partial) == FLASH_STORE_ERR_IO && writes == before);
     fail_read_slot = -1;
-    /* 模拟 CRC 正确但掩码语义错误的最新记录，回退到较早的两路结果。 */
+    /* 最新记录 CRC 正确但系数为零，应按代次回退到 v1 两路结果。 */
     uint8_t *payload = sectors[1] + sizeof(future);
     memcpy(&future, sectors[1], sizeof(future));
-    payload[5] = 8U;
+    assert(future.generation == 43U);
+    payload[6] = payload[7] = 0U;
     future.payload_crc32 = flash_crc32(payload, future.payload_length);
     future.header_crc32 = flash_crc32((uint8_t *)&future, offsetof(flash_record_header_t, header_crc32));
     memcpy(sectors[1], &future, sizeof(future));
-    assert(voltage_cal_record_load(&flash, &valid, &gain) == FLASH_STORE_OK && valid == 3U && gain == 2U);
-    ++future.format_version;
+    assert(voltage_cal_record_load(&flash, &valid, gains) == FLASH_STORE_OK && valid == 3U);
+    assert(memcmp(gains, partial, sizeof(gains)) == 0);
+    /* v3 有效 CRC 即按未知格式保留，两边都不再擦写。 */
+    payload[0] = 3U;
+    future.payload_crc32 = flash_crc32(payload, future.payload_length);
     future.header_crc32 = flash_crc32((uint8_t *)&future, offsetof(flash_record_header_t, header_crc32));
     memcpy(sectors[1], &future, sizeof(future));
-    assert(voltage_cal_record_save(&flash, 3U, 2U) == FLASH_STORE_ERR_UNSUPPORTED && writes == before);
+    assert(voltage_cal_record_save(&flash, 3U, partial) == FLASH_STORE_ERR_UNSUPPORTED && writes == before);
     assert(ip_crc == flash_crc32(sectors[3], FLASH_LAYOUT_SECTOR_SIZE));
-    puts("PASS: separate W25 voltage calibration masks, all torn writes, invalid and future records");
+    puts("PASS: W25 voltage calibration v1/v2, per-rail gains, all torn writes and future records");
     return 0;
 }

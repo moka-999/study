@@ -140,6 +140,9 @@ int  ddr_power_read_status(uint8_t rail, uint8_t *flags);
  */
 uint16_t ddr_power_get_mv(uint8_t rail);
 
+/* 三路运行目标与当前内存类型的标称值全部相同时返回三元素只读表（mV），拉偏时返回 NULL。 */
+const uint16_t *ddr_power_nominal_targets(void);
+
 /** 读取下次冷启动训练目标mV；非法轨返回0。与运行期拉偏缓存分开，不是实测值。 */
 uint16_t ddr_power_get_training_mv(uint8_t rail);
 

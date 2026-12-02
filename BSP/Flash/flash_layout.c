@@ -76,17 +76,32 @@ typedef struct {
     uint16_t struct_size;
     uint8_t valid_mask;
     uint8_t gain_mask;
+} voltage_cal_v1_t;
+
+typedef struct {
+    uint16_t schema_version;
+    uint16_t struct_size;
+    uint8_t valid_mask;
+    uint8_t reserved;
+    uint16_t gains[VOLTAGE_CAL_RAILS];
 } voltage_cal_info_t;
 
-_Static_assert(sizeof(voltage_cal_info_t) == 6U, "电压档位记录固定为6字节");
+_Static_assert(sizeof(voltage_cal_v1_t) == 6U, "旧版电压档位记录固定为6字节");
+_Static_assert(sizeof(voltage_cal_info_t) == 12U, "三轨万分比校准记录固定为12字节");
 static const record_area_t s_voltage_cal_area = {
     FLASH_LAYOUT_VOLTAGE_CAL_SLOT_A, FLASH_LAYOUT_VOLTAGE_CAL_SLOT_B,
     FLASH_RECORD_TYPE_VOLTAGE_CAL, sizeof(voltage_cal_info_t),
 };
 
-static int voltage_masks_valid(uint8_t valid_mask, uint8_t gain_mask)
+static int voltage_cal_valid(const voltage_cal_info_t *value)
 {
-    return valid_mask <= 7U && (gain_mask & valid_mask) == gain_mask;
+    if (value->valid_mask > 7U || value->reserved != 0U) return 0;
+    for (unsigned i = 0; i < VOLTAGE_CAL_RAILS; ++i) {
+        uint16_t gain = value->gains[i];
+        if (gain < VOLTAGE_CAL_GAIN_MIN || gain > VOLTAGE_CAL_GAIN_MAX ||
+            (!(value->valid_mask & (1U << i)) && gain != VOLTAGE_CAL_GAIN_ONE)) return 0;
+    }
+    return 1;
 }
 
 /*
@@ -357,7 +372,7 @@ static int record_payload_is_valid(const record_area_t *area, const void *payloa
         return boot_ip_is_valid(aligned.boot_ip.octets);
     }
     if (area->record_type == FLASH_RECORD_TYPE_VOLTAGE_CAL) {
-        return voltage_masks_valid(aligned.voltage_cal.valid_mask, aligned.voltage_cal.gain_mask);
+        return voltage_cal_valid(&aligned.voltage_cal);
     }
     if (area->record_type == FLASH_RECORD_TYPE_FRU) {
         if (area->payload_size == sizeof(aligned.fru)) return fru_is_valid(&aligned.fru);
@@ -382,7 +397,8 @@ static int record_layout_is_known(const flash_record_header_t *header,
         return prefix[0] == 1U && prefix[1] == sizeof(boot_ip_info_t);
     }
     if (expected_type == FLASH_RECORD_TYPE_VOLTAGE_CAL) {
-        return prefix[0] == 1U && prefix[1] == sizeof(voltage_cal_info_t);
+        return (prefix[0] == 1U && prefix[1] == sizeof(voltage_cal_v1_t)) ||
+               (prefix[0] == 2U && prefix[1] == sizeof(voltage_cal_info_t));
     }
     if (expected_type == FLASH_RECORD_TYPE_FRU) {
         return (prefix[0] == 2U && prefix[1] == sizeof(fru_info_t)) ||
@@ -448,15 +464,27 @@ static slot_state_t read_slot(flash_if_t *flash, const record_area_t *area,
     if (!record_layout_is_known(&local_header, area->record_type, prefix)) {
         return check_unknown_record(flash, address, &local_header);
     }
-    /* 已知旧格式交给相应兼容入口；不同大小不能写入当前调用者的缓冲。 */
-    if (local_header.payload_length != area->payload_size) return SLOT_INVALID;
+    /* 电压 v1 只有 6 字节，先按旧长度验 CRC，再在输出缓冲中展开为 v2。
+     * 这样旧副本也参与代次比较，首次更新时始终保留最近有效的副本。 */
+    int old_cal = area == &s_voltage_cal_area && prefix[0] == 1U;
+    if (local_header.payload_length != area->payload_size && !old_cal) return SLOT_INVALID;
 
     if (flash->read(flash, address + sizeof(local_header), payload,
-                    area->payload_size) != IF_OK) {
+                    local_header.payload_length) != IF_OK) {
         return SLOT_IO_ERROR;
     }
-    if (flash_crc32(payload, area->payload_size) != local_header.payload_crc32) {
+    if (flash_crc32(payload, local_header.payload_length) != local_header.payload_crc32) {
         return SLOT_INVALID;
+    }
+    if (old_cal) {
+        voltage_cal_v1_t old;
+        memcpy(&old, payload, sizeof(old));
+        if ((old.gain_mask & old.valid_mask) != old.gain_mask) return SLOT_INVALID;
+        voltage_cal_info_t value = {.schema_version = 2U, .struct_size = sizeof(value),
+                                    .valid_mask = old.valid_mask};
+        for (unsigned i = 0; i < VOLTAGE_CAL_RAILS; ++i)
+            value.gains[i] = old.gain_mask & (1U << i) ? 10100U : VOLTAGE_CAL_GAIN_ONE;
+        memcpy(payload, &value, sizeof(value));
     }
     if (!record_payload_is_valid(area, payload)) return SLOT_INVALID;
 
@@ -683,22 +711,24 @@ int boot_ip_record_save(flash_if_t *flash, const uint8_t octets[4])
     return save_app_config(flash, &s_boot_ip_area, &value);
 }
 
-int voltage_cal_record_load(flash_if_t *flash, uint8_t *valid_mask, uint8_t *gain_mask)
+int voltage_cal_record_load(flash_if_t *flash, uint8_t *valid_mask, uint16_t gains[VOLTAGE_CAL_RAILS])
 {
-    if (!valid_mask || !gain_mask) return FLASH_STORE_ERR_PARAM;
+    if (!valid_mask || !gains) return FLASH_STORE_ERR_PARAM;
     voltage_cal_info_t value;
     int rc = load_record(flash, &s_voltage_cal_area, &value, NULL);
     if (rc == FLASH_STORE_OK) {
         *valid_mask = value.valid_mask;
-        *gain_mask = value.gain_mask;
+        memcpy(gains, value.gains, sizeof(value.gains));
     }
     return rc;
 }
 
-int voltage_cal_record_save(flash_if_t *flash, uint8_t valid_mask, uint8_t gain_mask)
+int voltage_cal_record_save(flash_if_t *flash, uint8_t valid_mask, const uint16_t gains[VOLTAGE_CAL_RAILS])
 {
-    if (!voltage_masks_valid(valid_mask, gain_mask)) return FLASH_STORE_ERR_PARAM;
-    voltage_cal_info_t value = {1U, sizeof(voltage_cal_info_t), valid_mask, gain_mask};
+    if (!gains) return FLASH_STORE_ERR_PARAM;
+    voltage_cal_info_t value = {.schema_version = 2U, .struct_size = sizeof(value), .valid_mask = valid_mask};
+    memcpy(value.gains, gains, sizeof(value.gains));
+    if (!voltage_cal_valid(&value)) return FLASH_STORE_ERR_PARAM;
     return save_app_config(flash, &s_voltage_cal_area, &value);
 }
 

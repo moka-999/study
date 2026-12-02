@@ -78,23 +78,23 @@ int board_boot_ip_save(const uint8_t octets[4])
     return rc;
 }
 
-int board_voltage_cal_load(uint8_t *valid_mask, uint8_t *gain_mask)
+int board_voltage_cal_load(uint8_t *valid_mask, uint16_t gains[VOLTAGE_CAL_RAILS])
 {
-    if (!valid_mask || !gain_mask) return FLASH_STORE_ERR_PARAM;
+    if (!valid_mask || !gains) return FLASH_STORE_ERR_PARAM;
     if (!BOARD_W25_PRESENT) return FLASH_STORE_ERR_NOT_FOUND;
     if (flash_transaction_begin(1000U) != 0) return FLASH_STORE_ERR_IO;
-    int rc = voltage_cal_record_load(&flash_if, valid_mask, gain_mask);
+    int rc = voltage_cal_record_load(&flash_if, valid_mask, gains);
     flash_transaction_end();
     return rc;
 }
 
-int board_voltage_cal_save(uint8_t valid_mask, uint8_t gain_mask)
+int board_voltage_cal_save(uint8_t valid_mask, const uint16_t gains[VOLTAGE_CAL_RAILS])
 {
     if (!BOARD_W25_PRESENT) return FLASH_STORE_ERR_UNSUPPORTED;
     if (flash_transaction_begin(1000U) != 0) return FLASH_STORE_ERR_IO;
     flash_if_t config_flash = flash_if;
     config_flash.write = app_config_write;
-    int rc = voltage_cal_record_save(&config_flash, valid_mask, gain_mask);
+    int rc = voltage_cal_record_save(&config_flash, valid_mask, gains);
     flash_transaction_end();
     return rc;
 }

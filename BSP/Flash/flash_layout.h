@@ -24,6 +24,7 @@
 #define FLASH_LAYOUT_H
 
 #include "hal_if.h"
+#include "voltage_cal_gain.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -39,7 +40,7 @@
 #define FLASH_LAYOUT_VERSION_SLOT_B         0x00001000UL
 #define FLASH_LAYOUT_FRU_SLOT_A             0x00002000UL
 #define FLASH_LAYOUT_FRU_SLOT_B             0x00003000UL
-/* VDD1、VDD2、VDDQ 的自动补偿档位，与启动地址和 FRU 分开擦除。 */
+/* VDD1、VDD2、VDDQ 的电压校准系数，与启动地址和 FRU 分开擦除。 */
 #define FLASH_LAYOUT_VOLTAGE_CAL_SLOT_A     0x0000C000UL
 #define FLASH_LAYOUT_VOLTAGE_CAL_SLOT_B     0x0000D000UL
 /* 启动地址双副本，使用元数据区末尾两个独立扇区，避开原启动管理日志。 */
@@ -183,9 +184,10 @@ int fru_info_save(flash_if_t *flash, const fru_info_t *fru,
 int boot_ip_record_load(flash_if_t *flash, uint8_t octets[4]);
 int boot_ip_record_save(flash_if_t *flash, const uint8_t octets[4]);
 
-/* bit0/1/2 对应 VDD1/VDD2/VDDQ。valid=1 表示已确定档位，相应 gain=1 代表乘 1.010。 */
-int voltage_cal_record_load(flash_if_t *flash, uint8_t *valid_mask, uint8_t *gain_mask);
-int voltage_cal_record_save(flash_if_t *flash, uint8_t valid_mask, uint8_t gain_mask);
+/* bit0/1/2 标记三路已确认系数。系数单位为万分之一，未确认的轨填 10000。
+ * 读取旧记录时在 RAM 内转换为新格式，返回 FLASH_STORE_OK 时更新输出。 */
+int voltage_cal_record_load(flash_if_t *flash, uint8_t *valid_mask, uint16_t gains[VOLTAGE_CAL_RAILS]);
+int voltage_cal_record_save(flash_if_t *flash, uint8_t valid_mask, const uint16_t gains[VOLTAGE_CAL_RAILS]);
 
 /*
  * 仅供持久化格式升级使用：读取旧160字节或B1旧192字节FRU v1，

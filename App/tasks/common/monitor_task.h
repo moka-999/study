@@ -13,13 +13,14 @@ typedef struct {
     pwr_ctrl_state_t power_state;
     memory_monitor_sample_t memory;
     int32_t raw_voltage_mv[MEMORY_MONITOR_RAIL_COUNT]; /* 最近一次有效 AD 扫描，单位 mV。 */
-    uint8_t cal_valid_mask; /* 位 0..2 分别为 VDD1、VDD2、VDDQ 的已确认档。 */
-    uint8_t cal_gain_mask;  /* 位为 1 采用 1.010，未置位采用 1.000。 */
+    uint8_t cal_valid_mask; /* 位 0..2 分别表示 VDD1、VDD2、VDDQ 的系数已经验证。 */
+    uint16_t cal_gain[MEMORY_MONITOR_RAIL_COUNT]; /* 实际应用的增益，10000 表示 1.0000。 */
+    uint8_t cal_reason[MEMORY_MONITOR_RAIL_COUNT]; /* 每轨学习状态或最近一次未通过的原因。 */
     uint8_t cal_saved_mask; /* 已从 W25 读出或已写回验证的轨。 */
     int cal_storage_status; /* 最近一次 W25 操作返回的 FLASH_STORE 状态。 */
 } monitor_snapshot_t;
 
-/* 执行算法和扫描期间由业务任务传 1 冻结选档，恢复空闲传 0。重复设置无副作用。 */
+/* 执行算法和扫描期间由业务任务传 1 冻结学习，恢复空闲传 0。重复设置无副作用。 */
 void monitor_voltage_cal_freeze(int freeze);
 
 /* 监测任务最近一次发布时的器件状态；OFF时ready=0属于正常未启动。
