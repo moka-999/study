@@ -11,26 +11,26 @@
  * 本表不替代正式PC业务的参数、电源、RK-ready和算法生命周期检查。
  */
 static const rk_command_descriptor_t s_command_table[] = {
-    { 1U, "gtest-stuck-address", RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 粘滞地址测试。 */
-    { 2U, "gtest-rand",          RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 随机数测试。 */
-    { 3U, "gtest-xor",           RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 异或测试。 */
-    { 4U, "gtest-sub",           RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 减法测试。 */
-    { 5U, "gtest-mul",           RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 乘法测试。 */
-    { 6U, "gtest-div",           RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 除法测试。 */
-    { 7U, "gtest-or",            RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 按位或测试。 */
-    { 8U, "gtest-and",           RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 按位与测试。 */
-    { 9U, "gtest-seqinc",        RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 递增序列测试。 */
-    {10U, "gtest-solidbits",     RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 固定位模式测试。 */
-    {11U, "gtest-checkerboard",  RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 棋盘格测试。 */
-    {12U, "gtest-blockseq",      RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 块序列测试。 */
-    {13U, "gtest-walkbits0",     RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 0位行走测试。 */
-    {14U, "gtest-walkbits1",     RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 1位行走测试。 */
-    {15U, "gtest-bitspread",     RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 位扩散测试。 */
-    {16U, "gtest-bitflip",       RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 位翻转测试。 */
-    {0x91U, "mats",             RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 临时使用 RK 优化版 MATS；原版命令为 0x11。 */
-    {18U, "marchx",             RK_COMMAND_CATEGORY_FUNCTIONAL}, /* March X测试。 */
-    {19U, "marchc-",            RK_COMMAND_CATEGORY_FUNCTIONAL}, /* March C-测试。 */
-    {20U, "marchc+",            RK_COMMAND_CATEGORY_FUNCTIONAL}, /* March C+测试。 */
+    { 0x81U, "gtest-stuck-address", RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 粘滞地址测试。 */
+    { 0x82U, "gtest-rand",          RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 随机数测试。 */
+    { 0x83U, "gtest-xor",           RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 异或测试。 */
+    { 0x84U, "gtest-sub",           RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 减法测试。 */
+    { 0x85U, "gtest-mul",           RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 乘法测试。 */
+    { 0x86U, "gtest-div",           RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 除法测试。 */
+    { 0x87U, "gtest-or",            RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 按位或测试。 */
+    { 0x88U, "gtest-and",           RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 按位与测试。 */
+    { 0x89U, "gtest-seqinc",        RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 递增序列测试。 */
+    { 0x8AU, "gtest-solidbits",     RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 固定位模式测试。 */
+    {0x8BU, "gtest-checkerboard",  RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 棋盘格测试。 */
+    {0x8CU, "gtest-blockseq",      RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 块序列测试。 */
+    {0x8DU, "gtest-walkbits0",     RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 0位行走测试。 */
+    {0x8EU, "gtest-walkbits1",     RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 1位行走测试。 */
+    {0x8FU, "gtest-bitspread",     RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 位扩散测试。 */
+    {0x90U, "gtest-bitflip",       RK_COMMAND_CATEGORY_FUNCTIONAL}, /* 位翻转测试。 */
+    {0x91U, "mats",             RK_COMMAND_CATEGORY_FUNCTIONAL},   /* MATS测试 */
+    {0x92U, "marchx",             RK_COMMAND_CATEGORY_FUNCTIONAL}, /* March X测试。 */
+    {0x93U, "marchc-",            RK_COMMAND_CATEGORY_FUNCTIONAL}, /* March C-测试。 */
+    {0x94U, "marchc+",            RK_COMMAND_CATEGORY_FUNCTIONAL}, /* March C+测试。 */
     /* IDD名称严格保留RK文档括号中的大小写；本表不宣称标准测量窗口已实现。 */
     {21U, "idd_0",              RK_COMMAND_CATEGORY_PARAMETRIC},
     {22U, "idd_2P",             RK_COMMAND_CATEGORY_PARAMETRIC},
