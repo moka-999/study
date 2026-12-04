@@ -187,6 +187,29 @@ int pac1934_measure_all(pac1934_t *d, pac1934_measurement_t *out)
     return IF_OK;
 }
 
+int pac1934_read_latched_vbus_avg(const pac1934_t *d, uint16_t out_mv[4])
+{
+    if (!d || !out_mv || !d->bus || !d->bus->read_bytes || !d->active_mask ||
+        (d->active_mask & ~PAC1934_CH_MASK_ALL)) return IF_ERR;
+
+    /* ACC_COUNT 和 VBUSn_AVG 来自同一次锁存；直接用转换次数兼容 SLOW 引脚降速。 */
+    i2c_if_t *bus = d->bus;
+    uint8_t bytes[3];
+    if (bus->read_bytes(bus, d->addr, PAC1934_REG_ACC_COUNT, bytes, 3U) != IF_OK) return IF_ERR;
+    uint32_t conversions = ((uint32_t)bytes[0] << 16) | read_be16(bytes + 1);
+    if (conversions < 8U) return IF_ERR;
+
+    uint16_t values[4] = {0};
+    for (uint8_t ch = 0U; ch < 4U; ++ch) {
+        if (!(d->active_mask & (1U << ch))) continue;
+        if (bus->read_bytes(bus, d->addr, PAC1934_REG_VBUS1_AVG + ch, bytes, 2U) != IF_OK)
+            return IF_ERR;
+        values[ch] = (uint16_t)pac1934_vbus_mv(read_be16(bytes));
+    }
+    memcpy(out_mv, values, sizeof(values));
+    return IF_OK;
+}
+
 uint32_t pac1934_vbus_mv(uint16_t raw)
 {
     return (uint32_t)raw * 32000U / 65536U;

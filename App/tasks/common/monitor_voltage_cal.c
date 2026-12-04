@@ -11,6 +11,7 @@
 
 #define RAIL_MASK ((1U << MEMORY_MONITOR_RAIL_COUNT) - 1U)
 #define PAC_MAX_GAP_MS 100U
+#define PAC_MIN_SCAN_SAMPLES 4U
 #define AD_MAX_SCAN_MS 500U
 #define STORAGE_RETRY_MS 30000U
 
@@ -34,23 +35,38 @@ const char *monitor_cal_reason_name(uint8_t reason)
 }
 
 typedef struct {
-    uint32_t stable_since_ms;
     int32_t pac_min, pac_max, ad_min, ad_max;
     uint16_t sorted_ratios[BOARD_AD_CAL_LEARN_SCANS]; /* 每单位为 0.0001 倍。 */
-    uint8_t pac_active, scans, raw_within_tolerance, reason;
+    uint8_t scans, raw_within_tolerance, reason;
 } rail_candidate_t;
 
+/* 跟踪一次 AD 扫描期间的瞬时电压范围，识别突变；增益的参考值来自 VBUSn_AVG。 */
+typedef struct {
+    uint32_t min_mv, max_mv;
+} pac_rail_window_t;
+
+static struct {
+    pac_rail_window_t rail[MEMORY_MONITOR_RAIL_COUNT];
+    uint32_t first_ms, last_ms;
+    uint16_t count;
+} s_pac;
 static rail_candidate_t s_rails[MEMORY_MONITOR_RAIL_COUNT];
 static uint16_t s_gain[MEMORY_MONITOR_RAIL_COUNT];
 static uint8_t s_valid, s_saved, s_frozen, s_learn;
 static enum { WRITE_IDLE, WRITE_BUSY, WRITE_BACKOFF } s_write_state;
-static uint32_t s_last_pac_ms, s_last_attempt_ms;
+static uint32_t s_last_attempt_ms;
 static int s_storage = FLASH_STORE_ERR_NOT_FOUND;
+
+static void reset_candidates_locked(void)
+{
+    memset(s_rails, 0, sizeof(s_rails));
+    s_pac.count = 0U;
+}
 
 void monitor_cal_reset_candidates(void)
 {
     taskENTER_CRITICAL();
-    memset(s_rails, 0, sizeof(s_rails));
+    reset_candidates_locked();
     taskEXIT_CRITICAL();
 }
 
@@ -59,7 +75,7 @@ void monitor_voltage_cal_freeze(int freeze)
     taskENTER_CRITICAL();
     if (s_frozen != (freeze != 0)) {
         s_frozen = freeze != 0;
-        memset(s_rails, 0, sizeof(s_rails));
+        reset_candidates_locked();
     }
     taskEXIT_CRITICAL();
 }
@@ -70,6 +86,7 @@ void monitor_cal_load(void)
     uint16_t gains[MEMORY_MONITOR_RAIL_COUNT];
     int rc = board_voltage_cal_load(&valid, gains);
     taskENTER_CRITICAL();
+    reset_candidates_locked();
     s_valid = s_saved = rc == FLASH_STORE_OK ? valid : 0U;
     for (unsigned i = 0; i < MEMORY_MONITOR_RAIL_COUNT; ++i)
         s_gain[i] = s_valid & (1U << i) ? gains[i] : VOLTAGE_CAL_GAIN_ONE;
@@ -78,7 +95,7 @@ void monitor_cal_load(void)
     taskEXIT_CRITICAL();
 }
 
-/* 保持整个稳态区间的极差；超过门限时由调用者从当前点重新建窗。 */
+/* 跟踪连续独立扫描之间的极差，输入为每次的 AD 读数或 PAC 均值。 */
 static int in_stable_span(int32_t value, int32_t *low, int32_t *high)
 {
     if (value < *low) *low = value;
@@ -90,27 +107,34 @@ void monitor_cal_observe_pac(const memory_monitor_sample_t *sample, uint32_t now
 {
     taskENTER_CRITICAL();
     if (s_learn && !s_frozen && s_valid != RAIL_MASK) {
-        for (unsigned i = 0; i < MEMORY_MONITOR_RAIL_COUNT; ++i) {
-            rail_candidate_t *r = &s_rails[i];
-            if (!(sample->valid_mask & MEMORY_MONITOR_VALID_IDD)) {
-                r->pac_active = 0U;
-                r->scans = 0U;
-                r->reason = CAL_WAITING;
-                continue;
+        int valid = (sample->valid_mask & MEMORY_MONITOR_VALID_IDD) != 0U;
+        if (!valid || now_ms - s_pac.last_ms > PAC_MAX_GAP_MS || s_pac.count == UINT16_MAX)
+            reset_candidates_locked();
+        if (valid) {
+            if (!s_pac.count) s_pac.first_ms = now_ms;
+            for (unsigned i = 0; i < MEMORY_MONITOR_RAIL_COUNT; ++i) {
+                uint32_t mv = sample->idd[i].vbus_mv;
+                pac_rail_window_t *p = &s_pac.rail[i];
+                if (!s_pac.count) {
+                    p->min_mv = p->max_mv = mv;
+                } else {
+                    if (mv < p->min_mv) p->min_mv = mv;
+                    if (mv > p->max_mv) p->max_mv = mv;
+                }
             }
-            int32_t mv = (int32_t)sample->idd[i].vbus_mv;
-            if (!r->pac_active || now_ms - s_last_pac_ms > PAC_MAX_GAP_MS ||
-                !in_stable_span(mv, &r->pac_min, &r->pac_max)) {
-                r->stable_since_ms = now_ms;
-                r->pac_min = r->pac_max = mv;
-                r->pac_active = 1U;
-                r->scans = 0U;
-                r->reason = CAL_UNSTABLE;
-            }
+            ++s_pac.count;
+            s_pac.last_ms = now_ms;
         }
-        s_last_pac_ms = now_ms;
     }
     taskEXIT_CRITICAL();
+}
+
+int monitor_cal_needs_pac_avg(void)
+{
+    taskENTER_CRITICAL();
+    int needed = s_learn && !s_frozen && s_valid != RAIL_MASK && s_pac.count >= PAC_MIN_SCAN_SAMPLES;
+    taskEXIT_CRITICAL();
+    return needed;
 }
 
 static int32_t difference(int32_t a, int32_t b) { return a > b ? a - b : b - a; }
@@ -121,30 +145,37 @@ static int32_t gained(int32_t raw, uint16_t gain)
     return (raw * (int32_t)gain + (int32_t)VOLTAGE_CAL_GAIN_ONE / 2) / (int32_t)VOLTAGE_CAL_GAIN_ONE;
 }
 
-static uint8_t consider_rail(unsigned i, int32_t raw, int32_t pac, uint16_t nominal,
-                             uint32_t scan_ms, uint32_t now)
+static uint8_t consider_rail(unsigned i, int32_t raw, uint16_t nominal, const uint16_t *pac_avg_mv,
+                             uint32_t begin_ms, uint32_t end_ms)
 {
     rail_candidate_t *r = &s_rails[i];
+    const pac_rail_window_t *p = &s_pac.rail[i];
     if (nominal == 0U) {
         r->scans = 0U;
         return CAL_NON_NOMINAL;
     }
-    if (!r->pac_active || now - s_last_pac_ms > PAC_MAX_GAP_MS) {
+    if (!pac_avg_mv || s_pac.count < PAC_MIN_SCAN_SAMPLES || end_ms - s_pac.last_ms > PAC_MAX_GAP_MS) {
         r->scans = 0U;
         return CAL_WAITING;
     }
-    if (difference(pac, nominal) * 100U > nominal * BOARD_AD_CAL_NOMINAL_PERCENT) {
+    int32_t pac = pac_avg_mv[i];
+    if (difference(pac, nominal) * 100U > nominal * BOARD_AD_CAL_NOMINAL_PERCENT ||
+        difference((int32_t)p->min_mv, nominal) * 100U > nominal * BOARD_AD_CAL_NOMINAL_PERCENT ||
+        difference((int32_t)p->max_mv, nominal) * 100U > nominal * BOARD_AD_CAL_NOMINAL_PERCENT) {
         r->scans = 0U;
         return CAL_NON_NOMINAL;
     }
-    if (scan_ms > AD_MAX_SCAN_MS || now - r->stable_since_ms < scan_ms) {
+    if (end_ms - begin_ms > AD_MAX_SCAN_MS || s_pac.first_ms != begin_ms ||
+        p->max_mv - p->min_mv > BOARD_AD_CAL_PAC_RAW_SPAN_MV) {
         r->scans = 0U;
         return CAL_UNSTABLE;
     }
     if (r->scans == 0U) {
+        r->pac_min = r->pac_max = pac;
         r->ad_min = r->ad_max = raw;
         r->raw_within_tolerance = 0U;
-    } else if (!in_stable_span(raw, &r->ad_min, &r->ad_max)) {
+    } else if (!in_stable_span(raw, &r->ad_min, &r->ad_max) ||
+               !in_stable_span(pac, &r->pac_min, &r->pac_max)) {
         r->scans = 0U;
         return CAL_UNSTABLE;
     }
@@ -183,7 +214,8 @@ static uint8_t consider_rail(unsigned i, int32_t raw, int32_t pac, uint16_t nomi
 }
 
 void monitor_cal_apply_ad(monitor_snapshot_t *snapshot, uint32_t begin_ms, uint32_t end_ms,
-                          const uint16_t nominal_mv[MEMORY_MONITOR_RAIL_COUNT])
+                          const uint16_t nominal_mv[MEMORY_MONITOR_RAIL_COUNT],
+                          const uint16_t pac_avg_mv[MEMORY_MONITOR_RAIL_COUNT])
 {
     taskENTER_CRITICAL();
     for (unsigned i = 0; i < MEMORY_MONITOR_RAIL_COUNT; ++i) {
@@ -191,10 +223,11 @@ void monitor_cal_apply_ad(monitor_snapshot_t *snapshot, uint32_t begin_ms, uint3
         int32_t raw = snapshot->memory.voltage_mv[i];
         snapshot->raw_voltage_mv[i] = raw;
         if (s_learn && !s_frozen && !(s_valid & bit))
-            s_rails[i].reason = consider_rail(i, raw, (int32_t)snapshot->memory.idd[i].vbus_mv,
-                                              nominal_mv ? nominal_mv[i] : 0U, end_ms - begin_ms, end_ms);
+            s_rails[i].reason = consider_rail(i, raw, nominal_mv ? nominal_mv[i] : 0U,
+                                              pac_avg_mv, begin_ms, end_ms);
         if (s_valid & bit) snapshot->memory.voltage_mv[i] = gained(raw, s_gain[i]);
     }
+    s_pac.count = 0U; /* 每次扫描独立配对，验证阶段也必须使用全新的 PAC 读数。 */
     taskEXIT_CRITICAL();
 }
 

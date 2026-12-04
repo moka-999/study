@@ -6,6 +6,8 @@
 #define BOARD_AD_CAL_LEARN_SCANS        5U
 #define BOARD_AD_CAL_VERIFY_SCANS       3U
 #define BOARD_AD_CAL_NOMINAL_PERCENT    5U
+/* 单次 AD 扫描内 PAC 瞬时电压的峰峰值上限；跨扫描用硬件 VBUSn_AVG 和 AD 分别判稳。 */
+#define BOARD_AD_CAL_PAC_RAW_SPAN_MV    24U
 #define BOARD_AD_CAL_STABLE_SPAN_MV     4
 #define BOARD_AD_CAL_MAX_RESIDUAL_MV    6
 #define BOARD_AD_CAL_MIN_ADVANTAGE_MV   2

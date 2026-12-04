@@ -147,6 +147,11 @@ int pac1934_read_ch(pac1934_t *d, uint8_t ch, pac1934_chan_t *out);
  */
 int pac1934_measure_all(pac1934_t *d, pac1934_measurement_t *out);
 
+/* 在 measure_all 成功后持同一总线锁调用，读取本次 REFRESH_V 锁存的硬件均值。
+ * out_mv 至少 4 项，CH1..4 的单位为 mV，禁用通道填 0。转换不足 8 次或通信失败
+ * 返回 IF_ERR，保留输出及最近一次常规测量的诊断状态。此接口不再次刷新器件。 */
+int pac1934_read_latched_vbus_avg(const pac1934_t *d, uint16_t out_mv[4]);
+
 /* 以下纯整数换算不访问硬件；电阻单位µΩ；除零或非法功率码返回0而非错误码。 */
 uint32_t pac1934_vbus_mv(uint16_t vbus_reg);
 uint64_t pac1934_current_ua(uint16_t vsense_reg, uint32_t rsense_uohm);

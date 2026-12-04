@@ -408,11 +408,13 @@ void StartMonitorTask(void *argument)
                 } else {
                     snapshot.memory.valid_mask &= (uint8_t)~MEMORY_MONITOR_VALID_IDD;
                 }
-                monitor_cal_observe_pac(&snapshot.memory, HAL_GetTick());
-
                 now_ms = HAL_GetTick();
-                if ((ready_groups & MEMORY_MONITOR_VALID_VOLTAGE) != 0U &&
-                    (uint32_t)(now_ms - last_adc_ms) >= MONITOR_ADC_POLL_MS) {
+                int voltage_due = (ready_groups & MEMORY_MONITOR_VALID_VOLTAGE) != 0U &&
+                                  (uint32_t)(now_ms - last_adc_ms) >= MONITOR_ADC_POLL_MS;
+                /* 从本次 AD 首次轮询到最后一轨到齐，只累计同一扫描内的 PAC 新读数。 */
+                if (voltage_due || s_monitor.voltage_collecting)
+                    monitor_cal_observe_pac(&snapshot.memory, now_ms);
+                if (voltage_due) {
                     uint32_t begin_ms = now_ms;
                     int result = memory_monitor_poll_voltage(&s_monitor, &snapshot.memory,
                                                              now_ms, &begin_ms);
@@ -420,8 +422,15 @@ void StartMonitorTask(void *argument)
                     if (result != 0) {
                         if (result > 0) {
                             voltage_ms = begin_ms;
-                            monitor_cal_apply_ad(&snapshot, begin_ms, last_adc_ms,
-                                                 ddr_power_nominal_targets());
+                            const uint16_t *nominal = ddr_power_nominal_targets();
+                            uint16_t avg_mv[4];
+                            const uint16_t *reference = NULL;
+                            /* 常规 PAC 读数与均值共用本轮 REFRESH_V，整个事务持有采样锁。 */
+                            if (nominal && (snapshot.memory.valid_mask & MEMORY_MONITOR_VALID_IDD) &&
+                                monitor_cal_needs_pac_avg() &&
+                                pac1934_read_latched_vbus_avg(&s_monitor.pac, avg_mv) == IF_OK)
+                                reference = avg_mv;
+                            monitor_cal_apply_ad(&snapshot, begin_ms, last_adc_ms, nominal, reference);
                         } else {
                             monitor_cal_reset_candidates();
                         }
