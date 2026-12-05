@@ -186,23 +186,6 @@ static const record_area_t s_fru_area = {
     sizeof(fru_info_t),
 };
 
-static const record_area_t s_fru_v1_area = {
-    FLASH_LAYOUT_FRU_SLOT_A,
-    FLASH_LAYOUT_FRU_SLOT_B,
-    FLASH_RECORD_TYPE_FRU,
-    sizeof(fru_info_v1_t),
-};
-
-static const record_area_t s_fru_b1_v1_area = {
-    FLASH_LAYOUT_FRU_SLOT_A, FLASH_LAYOUT_FRU_SLOT_B,
-    FLASH_RECORD_TYPE_FRU, sizeof(fru_info_b1_v1_t),
-};
-
-static const record_area_t s_version_legacy_area = {
-    FLASH_LAYOUT_VERSION_SLOT_A, FLASH_LAYOUT_VERSION_SLOT_B,
-    FLASH_RECORD_TYPE_FIRMWARE_VERSION, sizeof(firmware_version_legacy_t),
-};
-
 static uint32_t crc32_update(uint32_t crc, const uint8_t *data, uint32_t length)
 {
     while (length-- != 0U) {
@@ -297,29 +280,6 @@ static int fru_is_valid(const fru_info_t *fru)
              !ipv4_is_zero(fru->configured_netmask)));
 }
 
-static int fru_v1_is_valid(const fru_info_v1_t *fru)
-{
-    return fru != NULL &&
-           fru->schema_version == 1U &&
-           fru->struct_size == sizeof(*fru) &&
-           fru->network_mode <= FRU_NETWORK_MODE_DHCP &&
-           fixed_string_is_terminated(fru->product_name,
-                                      sizeof(fru->product_name)) &&
-           fixed_string_is_terminated(fru->serial_number,
-                                      sizeof(fru->serial_number)) &&
-           fixed_string_is_terminated(fru->hardware_revision,
-                                      sizeof(fru->hardware_revision)) &&
-           fixed_string_is_terminated(fru->manufacturing_date,
-                                      sizeof(fru->manufacturing_date)) &&
-           fixed_string_is_terminated(fru->site_label,
-                                      sizeof(fru->site_label)) &&
-           (fru->network_mode == FRU_NETWORK_MODE_UNSET ||
-            fru->service_port != 0U) &&
-           (fru->network_mode != FRU_NETWORK_MODE_STATIC ||
-            (!ipv4_is_zero(fru->configured_ipv4) &&
-             !ipv4_is_zero(fru->configured_netmask)));
-}
-
 static int generation_is_newer(uint32_t left, uint32_t right)
 {
     /* 有符号差值使 0xFFFFFFFF -> 0 的自然回绕仍能判定为“更新”。 */
@@ -335,54 +295,101 @@ static int legacy_version_is_valid(const firmware_version_legacy_t *info)
            fixed_string_is_terminated(info->target, sizeof(info->target));
 }
 
-static int fru_b1_v1_is_valid(const fru_info_b1_v1_t *fru)
+/* CRC 后按盘上长度解释字节，通过 union 保证各字段自然对齐。 */
+typedef union {
+    fru_info_t fru;
+    fru_info_v1_t fru160;
+    fru_info_b1_v1_t fru192;
+    firmware_version_info_t version;
+    firmware_version_legacy_t version96;
+    boot_ip_info_t boot_ip;
+    voltage_cal_info_t cal;
+    voltage_cal_v1_t cal_v1;
+} record_payload_t;
+
+typedef struct {
+    record_payload_t value;
+    uint32_t generation;
+    int legacy;
+} record_slot_t;
+
+static void convert_fru_v1(const fru_info_v1_t *old, fru_info_t *fru)
 {
-    return fru->schema_version == 1U && fru->struct_size == sizeof(*fru) &&
-           fru->mac_valid <= 1U && fru->network_mode <= FRU_NETWORK_MODE_DHCP &&
-           fixed_string_is_terminated(fru->product_name, sizeof(fru->product_name)) &&
-           fixed_string_is_terminated(fru->part_number, sizeof(fru->part_number)) &&
-           fixed_string_is_terminated(fru->serial_number, sizeof(fru->serial_number)) &&
-           fixed_string_is_terminated(fru->hardware_revision, sizeof(fru->hardware_revision)) &&
-           fixed_string_is_terminated(fru->manufacturing_date, sizeof(fru->manufacturing_date)) &&
-           fixed_string_is_terminated(fru->site_label, sizeof(fru->site_label)) &&
-           (fru->network_mode == FRU_NETWORK_MODE_UNSET || fru->service_port != 0U) &&
-           (fru->network_mode != FRU_NETWORK_MODE_STATIC ||
-            (!ipv4_is_zero(fru->configured_ipv4) && !ipv4_is_zero(fru->configured_netmask)));
+    fru_info_init(fru);
+    /* 160 字节版与 v2 共享字段前缀，保留 v2 的 schema 和 struct_size。 */
+    memcpy((uint8_t *)fru + 4U, (const uint8_t *)old + 4U, offsetof(fru_info_t, tester_name) - 4U);
+    memcpy(fru->reserved, old->reserved, sizeof(fru->reserved));
 }
 
-/*
- * CRC只证明字节未损坏，不证明字符串/网络字段合法。每槽在成为SLOT_VALID
- * 前都要检查语义，不能选出latest后才发现错误并丢弃另一个可用副本。
- * 调用者可能传uint8_t数组；先拷入对齐union，禁止把字节缓冲强转为结构指针。
- */
-static int record_payload_is_valid(const record_area_t *area, const void *payload)
+static void convert_b1_fru_v1(const fru_info_b1_v1_t *old, fru_info_t *fru)
 {
-    union {
-        fru_info_t fru;
-        fru_info_v1_t fru160;
-        fru_info_b1_v1_t fru192;
-        firmware_version_info_t version;
-        firmware_version_legacy_t version96;
-        boot_ip_info_t boot_ip;
-        voltage_cal_info_t voltage_cal;
-    } aligned;
-    if (area->payload_size > sizeof(aligned)) return 0;
-    memcpy(&aligned, payload, area->payload_size);
-    if (area->record_type == FLASH_RECORD_TYPE_BOOT_IP) {
-        return boot_ip_is_valid(aligned.boot_ip.octets);
+    fru_info_init(fru);
+    memcpy(fru->product_name, old->product_name, sizeof(fru->product_name));
+    memcpy(fru->serial_number, old->serial_number, sizeof(fru->serial_number));
+    memcpy(fru->hardware_revision, old->hardware_revision, sizeof(fru->hardware_revision));
+    memcpy(fru->manufacturing_date, old->manufacturing_date, sizeof(fru->manufacturing_date));
+    if (old->mac_valid) memcpy(fru->mac_address, old->mac_address, sizeof(fru->mac_address));
+    fru->network_mode = old->network_mode;
+    memcpy(fru->configured_ipv4, old->configured_ipv4, sizeof(fru->configured_ipv4));
+    memcpy(fru->configured_netmask, old->configured_netmask, sizeof(fru->configured_netmask));
+    memcpy(fru->configured_gateway, old->configured_gateway, sizeof(fru->configured_gateway));
+    fru->service_port = old->service_port;
+    memcpy(fru->site_label, old->site_label, sizeof(fru->site_label));
+    memcpy(fru->reserved, old->reserved, sizeof(fru->reserved));
+}
+
+static void convert_version(const firmware_version_legacy_t *old, firmware_version_info_t *value)
+{
+    memset(value, 0, sizeof(*value));
+    value->schema_version = FIRMWARE_VERSION_SCHEMA_VERSION;
+    value->struct_size = sizeof(*value);
+    value->version_major = old->version_major;
+    value->version_minor = old->version_minor;
+    value->version_patch = old->version_patch;
+    value->image_length = old->image_length;
+    value->image_crc32 = old->image_crc32;
+    memcpy(value->build_time_utc, old->build_time_utc, sizeof(value->build_time_utc));
+    memcpy(value->build_id, old->build_id, sizeof(value->build_id));
+    memcpy(value->target, old->target, sizeof(value->target));
+}
+
+static int decode_record(const record_area_t *area, uint32_t length, const record_payload_t *raw, record_slot_t *slot)
+{
+    record_payload_t *value = &slot->value;
+    slot->legacy = length != area->payload_size;
+    if (!slot->legacy) memcpy(value, raw, length);
+    switch (area->record_type) {
+    case FLASH_RECORD_TYPE_BOOT_IP:
+        return boot_ip_is_valid(value->boot_ip.octets);
+    case FLASH_RECORD_TYPE_VOLTAGE_CAL:
+        if (slot->legacy) {
+            const voltage_cal_v1_t *old = &raw->cal_v1;
+            if ((old->gain_mask & old->valid_mask) != old->gain_mask) return 0;
+            value->cal = (voltage_cal_info_t){
+                .schema_version = 2U, .struct_size = sizeof(value->cal), .valid_mask = old->valid_mask};
+            for (unsigned i = 0; i < VOLTAGE_CAL_RAILS; ++i)
+                value->cal.gains[i] = old->gain_mask & (1U << i) ? 10100U : VOLTAGE_CAL_GAIN_ONE;
+        }
+        return voltage_cal_valid(&value->cal);
+    case FLASH_RECORD_TYPE_FRU:
+        if (length == sizeof(raw->fru160)) {
+            convert_fru_v1(&raw->fru160, &value->fru);
+        } else if (length == sizeof(raw->fru192)) {
+            const fru_info_b1_v1_t *old = &raw->fru192;
+            if (old->mac_valid > 1U || !fixed_string_is_terminated(old->part_number, sizeof(old->part_number)))
+                return 0;
+            convert_b1_fru_v1(old, &value->fru);
+        }
+        return fru_is_valid(&value->fru);
+    case FLASH_RECORD_TYPE_FIRMWARE_VERSION:
+        if (slot->legacy) {
+            if (!legacy_version_is_valid(&raw->version96)) return 0;
+            convert_version(&raw->version96, &value->version);
+        }
+        return firmware_info_is_valid(&value->version);
+    default:
+        return 0;
     }
-    if (area->record_type == FLASH_RECORD_TYPE_VOLTAGE_CAL) {
-        return voltage_cal_valid(&aligned.voltage_cal);
-    }
-    if (area->record_type == FLASH_RECORD_TYPE_FRU) {
-        if (area->payload_size == sizeof(aligned.fru)) return fru_is_valid(&aligned.fru);
-        if (area->payload_size == sizeof(aligned.fru160)) return fru_v1_is_valid(&aligned.fru160);
-        if (area->payload_size == sizeof(aligned.fru192)) return fru_b1_v1_is_valid(&aligned.fru192);
-    } else if (area->record_type == FLASH_RECORD_TYPE_FIRMWARE_VERSION) {
-        if (area->payload_size == sizeof(aligned.version)) return firmware_info_is_valid(&aligned.version);
-        if (area->payload_size == sizeof(aligned.version96)) return legacy_version_is_valid(&aligned.version96);
-    }
-    return 0;
 }
 
 /* 只识别已知持久化ABI；同为schema=1也必须同时核对struct_size。 */
@@ -432,222 +439,101 @@ static slot_state_t check_unknown_record(flash_if_t *flash, uint32_t address,
                ? SLOT_UNSUPPORTED : SLOT_INVALID;
 }
 
-static slot_state_t read_slot(flash_if_t *flash, const record_area_t *area,
-                              uint32_t address, void *payload,
-                              flash_record_header_t *header)
+static slot_state_t read_slot(flash_if_t *flash, const record_area_t *area, uint32_t address, record_slot_t *slot)
 {
-    flash_record_header_t local_header;
-    uint32_t expected_header_crc;
-    uint16_t prefix[2] = {0U, 0U};
-
-    if (flash->read(flash, address, (uint8_t *)&local_header,
-                    sizeof(local_header)) != IF_OK) {
-        return SLOT_IO_ERROR;
-    }
-
-    if (local_header.magic == 0xFFFFFFFFUL) {
-        return SLOT_EMPTY;
-    }
-
-    expected_header_crc = flash_crc32((const uint8_t *)&local_header,
-                                      offsetof(flash_record_header_t, header_crc32));
-    if (local_header.magic != FLASH_RECORD_MAGIC ||
-        local_header.header_crc32 != expected_header_crc) {
+    flash_record_header_t header;
+    if (flash->read(flash, address, (uint8_t *)&header, sizeof(header)) != IF_OK) return SLOT_IO_ERROR;
+    if (header.magic == 0xFFFFFFFFUL) return SLOT_EMPTY;
+    if (header.magic != FLASH_RECORD_MAGIC ||
+        header.header_crc32 != flash_crc32((const uint8_t *)&header, offsetof(flash_record_header_t, header_crc32)))
         return SLOT_INVALID;
-    }
 
-    if (local_header.payload_length >= sizeof(prefix) &&
-        local_header.payload_length <= FLASH_LAYOUT_SECTOR_SIZE - sizeof(local_header)) {
-        if (flash->read(flash, address + sizeof(local_header),
-                        (uint8_t *)prefix, sizeof(prefix)) != IF_OK) return SLOT_IO_ERROR;
-    }
-    if (!record_layout_is_known(&local_header, area->record_type, prefix)) {
-        return check_unknown_record(flash, address, &local_header);
-    }
-    /* 电压 v1 只有 6 字节，先按旧长度验 CRC，再在输出缓冲中展开为 v2。
-     * 这样旧副本也参与代次比较，首次更新时始终保留最近有效的副本。 */
-    int old_cal = area == &s_voltage_cal_area && prefix[0] == 1U;
-    if (local_header.payload_length != area->payload_size && !old_cal) return SLOT_INVALID;
-
-    if (flash->read(flash, address + sizeof(local_header), payload,
-                    local_header.payload_length) != IF_OK) {
+    record_payload_t raw;
+    uint16_t prefix[2];
+    if (header.payload_length < sizeof(prefix) || header.payload_length > sizeof(raw))
+        return check_unknown_record(flash, address, &header);
+    if (flash->read(flash, address + sizeof(header), (uint8_t *)&raw, header.payload_length) != IF_OK)
         return SLOT_IO_ERROR;
-    }
-    if (flash_crc32(payload, local_header.payload_length) != local_header.payload_crc32) {
-        return SLOT_INVALID;
-    }
-    if (old_cal) {
-        voltage_cal_v1_t old;
-        memcpy(&old, payload, sizeof(old));
-        if ((old.gain_mask & old.valid_mask) != old.gain_mask) return SLOT_INVALID;
-        voltage_cal_info_t value = {.schema_version = 2U, .struct_size = sizeof(value),
-                                    .valid_mask = old.valid_mask};
-        for (unsigned i = 0; i < VOLTAGE_CAL_RAILS; ++i)
-            value.gains[i] = old.gain_mask & (1U << i) ? 10100U : VOLTAGE_CAL_GAIN_ONE;
-        memcpy(payload, &value, sizeof(value));
-    }
-    if (!record_payload_is_valid(area, payload)) return SLOT_INVALID;
-
-    if (header != NULL) {
-        *header = local_header;
-    }
-    return SLOT_VALID;
+    if (flash_crc32((const uint8_t *)&raw, header.payload_length) != header.payload_crc32) return SLOT_INVALID;
+    memcpy(prefix, &raw, sizeof(prefix));
+    if (!record_layout_is_known(&header, area->record_type, prefix)) return SLOT_UNSUPPORTED;
+    slot->generation = header.generation;
+    return decode_record(area, header.payload_length, &raw, slot) ? SLOT_VALID : SLOT_INVALID;
 }
 
-/* 读取并转换一个旧FRU副本；这里只操作RAM，不擦写旧记录。 */
-static slot_state_t read_legacy_fru_slot(flash_if_t *flash, uint32_t address,
-                                         fru_info_t *fru, flash_record_header_t *header)
+typedef enum { READ_LATEST, READ_LEGACY_FRU, SELECT_FOR_WRITE } selection_t;
+
+static int is_app_config(const record_area_t *area)
 {
-    union { fru_info_v1_t v1; fru_info_b1_v1_t b1; } legacy;
-    slot_state_t state = read_slot(flash, &s_fru_v1_area, address, &legacy.v1, header);
-    fru_info_init(fru);
-    if (state == SLOT_VALID) {
-        /* 160字节v1与v2的公共字段前缀相同，跳过schema/size以保留v2标识。 */
-        memcpy((uint8_t *)fru + 4U, (const uint8_t *)&legacy.v1 + 4U,
-               offsetof(fru_info_t, tester_name) - 4U);
-        memcpy(fru->reserved, legacy.v1.reserved, sizeof(fru->reserved));
-        return SLOT_VALID;
-    }
-    if (state != SLOT_INVALID) return state;
-    state = read_slot(flash, &s_fru_b1_v1_area, address, &legacy.b1, header);
-    if (state != SLOT_VALID) return state;
-    memcpy(fru->product_name, legacy.b1.product_name, sizeof(fru->product_name));
-    memcpy(fru->serial_number, legacy.b1.serial_number, sizeof(fru->serial_number));
-    memcpy(fru->hardware_revision, legacy.b1.hardware_revision, sizeof(fru->hardware_revision));
-    memcpy(fru->manufacturing_date, legacy.b1.manufacturing_date, sizeof(fru->manufacturing_date));
-    if (legacy.b1.mac_valid) memcpy(fru->mac_address, legacy.b1.mac_address, sizeof(fru->mac_address));
-    fru->network_mode = legacy.b1.network_mode;
-    memcpy(fru->configured_ipv4, legacy.b1.configured_ipv4, sizeof(fru->configured_ipv4));
-    memcpy(fru->configured_netmask, legacy.b1.configured_netmask, sizeof(fru->configured_netmask));
-    memcpy(fru->configured_gateway, legacy.b1.configured_gateway, sizeof(fru->configured_gateway));
-    fru->service_port = legacy.b1.service_port;
-    memcpy(fru->site_label, legacy.b1.site_label, sizeof(fru->site_label));
-    memcpy(fru->reserved, legacy.b1.reserved, sizeof(fru->reserved));
-    return fru_is_valid(fru) ? SLOT_VALID : SLOT_INVALID;
+    return area == &s_boot_ip_area || area == &s_voltage_cal_area;
 }
 
-/* 写入新格式前也把旧副本纳入代次比较，永远先替换较旧副本。 */
-static slot_state_t read_legacy_slot(flash_if_t *flash, const record_area_t *area,
-                                     uint32_t address, flash_record_header_t *header)
+/* 每份物理副本只读一次。保留两类配置的严格 I/O 语义，以及 FRU/版本的可用副本回退。 */
+static int select_record(flash_if_t *flash, const record_area_t *area, selection_t mode, record_slot_t *latest,
+                         uint32_t *next_address)
 {
-    if (area->record_type == FLASH_RECORD_TYPE_FRU) {
-        fru_info_t fru;
-        return read_legacy_fru_slot(flash, address, &fru, header);
+    record_slot_t other;
+    slot_state_t a = read_slot(flash, area, area->slot_a, latest);
+    slot_state_t b = read_slot(flash, area, area->slot_b, &other);
+    int io_error = a == SLOT_IO_ERROR || b == SLOT_IO_ERROR;
+    if (is_app_config(area) && io_error) return FLASH_STORE_ERR_IO;
+    if (a == SLOT_UNSUPPORTED || b == SLOT_UNSUPPORTED) return FLASH_STORE_ERR_UNSUPPORTED;
+    if (mode == SELECT_FOR_WRITE && io_error) return FLASH_STORE_ERR_IO;
+    if (mode == READ_LEGACY_FRU) {
+        if (a == SLOT_VALID && !latest->legacy) a = SLOT_INVALID;
+        if (b == SLOT_VALID && !other.legacy) b = SLOT_INVALID;
     }
-    if (area->record_type != FLASH_RECORD_TYPE_FIRMWARE_VERSION) return SLOT_INVALID;
-    firmware_version_legacy_t version;
-    return read_slot(flash, &s_version_legacy_area, address, &version, header);
+
+    if (next_address) *next_address = area->slot_a;
+    if (a != SLOT_VALID && b != SLOT_VALID) {
+        if (io_error) return FLASH_STORE_ERR_IO;
+        return a == SLOT_INVALID || b == SLOT_INVALID ? FLASH_STORE_ERR_CORRUPT : FLASH_STORE_ERR_NOT_FOUND;
+    }
+
+    /* 通常选较新副本，同代选 A。版本/FRU 查询的旧格式必须严格比当前格式更新。 */
+    if (b == SLOT_VALID && (a != SLOT_VALID || generation_is_newer(other.generation, latest->generation) ||
+                            (mode == READ_LATEST && !is_app_config(area) && latest->legacy && !other.legacy &&
+                             !generation_is_newer(latest->generation, other.generation)))) {
+        *latest = other;
+    } else if (next_address) {
+        *next_address = area->slot_b;
+    }
+    return FLASH_STORE_OK;
 }
 
-static int load_record(flash_if_t *flash, const record_area_t *area,
-                       void *payload, uint32_t *generation)
+static int load_record(flash_if_t *flash, const record_area_t *area, selection_t mode, void *payload,
+                       uint32_t *generation)
 {
-    uint8_t payload_a[sizeof(fru_info_t)];
-    uint8_t payload_b[sizeof(fru_info_t)];
-    flash_record_header_t header_a;
-    flash_record_header_t header_b;
-    slot_state_t state_a;
-    slot_state_t state_b;
-    const void *selected_payload;
-    uint32_t selected_generation;
-
-    if (!flash_interface_is_valid(flash) || area == NULL || payload == NULL ||
-        area->payload_size > sizeof(payload_a)) {
-        return FLASH_STORE_ERR_PARAM;
+    if (!flash_interface_is_valid(flash) || !payload) return FLASH_STORE_ERR_PARAM;
+    record_slot_t latest;
+    int rc = select_record(flash, area, mode, &latest, NULL);
+    if (rc != FLASH_STORE_OK) return rc;
+    if (generation) *generation = latest.generation;
+    if (area == &s_fru_area && mode == READ_LATEST && latest.legacy) {
+        memset(payload, 0, area->payload_size);
+        return FLASH_STORE_ERR_LEGACY;
     }
-
-    state_a = read_slot(flash, area, area->slot_a, payload_a, &header_a);
-    state_b = read_slot(flash, area, area->slot_b, payload_b, &header_b);
-
-    /* 配置副本读失败时无法确定最新值，不能据旧值报告保存成功。 */
-    if ((area == &s_boot_ip_area || area == &s_voltage_cal_area) &&
-        (state_a == SLOT_IO_ERROR || state_b == SLOT_IO_ERROR)) return FLASH_STORE_ERR_IO;
-
-    /* 即使另一个副本可读，也不能把有效未知格式当损坏并触发默认写入。 */
-    if (state_a == SLOT_UNSUPPORTED || state_b == SLOT_UNSUPPORTED) {
-        return FLASH_STORE_ERR_UNSUPPORTED;
-    }
-
-    if (state_a == SLOT_VALID && state_b == SLOT_VALID) {
-        if (generation_is_newer(header_b.generation, header_a.generation)) {
-            selected_payload = payload_b;
-            selected_generation = header_b.generation;
-        } else {
-            selected_payload = payload_a;
-            selected_generation = header_a.generation;
-        }
-    } else if (state_a == SLOT_VALID) {
-        selected_payload = payload_a;
-        selected_generation = header_a.generation;
-    } else if (state_b == SLOT_VALID) {
-        selected_payload = payload_b;
-        selected_generation = header_b.generation;
-    } else {
-        if (state_a == SLOT_IO_ERROR || state_b == SLOT_IO_ERROR) {
-            return FLASH_STORE_ERR_IO;
-        }
-        if (state_a == SLOT_INVALID || state_b == SLOT_INVALID) {
-            return FLASH_STORE_ERR_CORRUPT;
-        }
-        return FLASH_STORE_ERR_NOT_FOUND;
-    }
-
-    memcpy(payload, selected_payload, area->payload_size);
-    if (generation != NULL) {
-        *generation = selected_generation;
-    }
+    memcpy(payload, &latest.value, area->payload_size);
     return FLASH_STORE_OK;
 }
 
 static int save_record(flash_if_t *flash, const record_area_t *area,
                        const void *payload, uint32_t *generation)
 {
-    uint8_t probe_payload[sizeof(fru_info_t)];
-    uint8_t record[sizeof(flash_record_header_t) + sizeof(fru_info_t)];
-    flash_record_header_t header_a;
-    flash_record_header_t header_b;
-    flash_record_header_t new_header;
-    flash_record_header_t verify_header;
-    slot_state_t state_a;
-    slot_state_t state_b;
+    if (!flash_interface_is_valid(flash) || !flash->write || !payload) return FLASH_STORE_ERR_PARAM;
+    record_slot_t latest;
     uint32_t target_address;
-    uint32_t next_generation;
-
-    if (!flash_interface_is_valid(flash) || flash->write == NULL || area == NULL || payload == NULL ||
-        area->payload_size > sizeof(probe_payload)) {
-        return FLASH_STORE_ERR_PARAM;
+    uint32_t next_generation = 1U;
+    int rc = select_record(flash, area, SELECT_FOR_WRITE, &latest, &target_address);
+    if (rc == FLASH_STORE_OK) {
+        if (is_app_config(area) && memcmp(&latest.value, payload, area->payload_size) == 0) return FLASH_STORE_OK;
+        next_generation = latest.generation + 1U;
+    } else if (rc != FLASH_STORE_ERR_NOT_FOUND && rc != FLASH_STORE_ERR_CORRUPT) {
+        return rc;
     }
 
-    state_a = read_slot(flash, area, area->slot_a, probe_payload, &header_a);
-    state_b = read_slot(flash, area, area->slot_b, probe_payload, &header_b);
-    if (state_a == SLOT_INVALID) state_a = read_legacy_slot(flash, area, area->slot_a, &header_a);
-    if (state_b == SLOT_INVALID) state_b = read_legacy_slot(flash, area, area->slot_b, &header_b);
-    if (state_a == SLOT_UNSUPPORTED || state_b == SLOT_UNSUPPORTED) {
-        return FLASH_STORE_ERR_UNSUPPORTED;
-    }
-    if (state_a == SLOT_IO_ERROR || state_b == SLOT_IO_ERROR) {
-        return FLASH_STORE_ERR_IO;
-    }
-
-    if (state_a == SLOT_VALID && state_b == SLOT_VALID) {
-        if (generation_is_newer(header_b.generation, header_a.generation)) {
-            target_address = area->slot_a;
-            next_generation = header_b.generation + 1U;
-        } else {
-            target_address = area->slot_b;
-            next_generation = header_a.generation + 1U;
-        }
-    } else if (state_a == SLOT_VALID) {
-        target_address = area->slot_b;
-        next_generation = header_a.generation + 1U;
-    } else if (state_b == SLOT_VALID) {
-        target_address = area->slot_a;
-        next_generation = header_b.generation + 1U;
-    } else {
-        target_address = area->slot_a;
-        next_generation = 1U;
-    }
-
+    uint8_t record[sizeof(flash_record_header_t) + sizeof(record_payload_t)];
+    flash_record_header_t new_header;
     memset(&new_header, 0xFF, sizeof(new_header));
     new_header.magic = FLASH_RECORD_MAGIC;
     new_header.format_version = FLASH_RECORD_FORMAT_VERSION;
@@ -670,9 +556,8 @@ static int save_record(flash_if_t *flash, const record_area_t *area,
         return FLASH_STORE_ERR_IO;
     }
 
-    if (read_slot(flash, area, target_address, probe_payload, &verify_header) != SLOT_VALID ||
-        verify_header.generation != next_generation ||
-        memcmp(probe_payload, payload, area->payload_size) != 0) {
+    if (read_slot(flash, area, target_address, &latest) != SLOT_VALID || latest.legacy ||
+        latest.generation != next_generation || memcmp(&latest.value, payload, area->payload_size) != 0) {
         return FLASH_STORE_ERR_VERIFY;
     }
 
@@ -686,21 +571,9 @@ int boot_ip_record_load(flash_if_t *flash, uint8_t octets[4])
 {
     if (!octets) return FLASH_STORE_ERR_PARAM;
     boot_ip_info_t current;
-    int rc = load_record(flash, &s_boot_ip_area, &current, NULL);
+    int rc = load_record(flash, &s_boot_ip_area, READ_LATEST, &current, NULL);
     if (rc == FLASH_STORE_OK) memcpy(octets, current.octets, sizeof(current.octets));
     return rc;
-}
-
-/* 同一块板重复提交相同的运行配置时不擦写；两类小记录都带 schema 和长度。 */
-static int save_app_config(flash_if_t *flash, const record_area_t *area, const void *value)
-{
-    union { boot_ip_info_t ip; voltage_cal_info_t cal; } current;
-    if (!flash || !flash->write) return FLASH_STORE_ERR_PARAM;
-    int rc = load_record(flash, area, &current, NULL);
-    if (rc == FLASH_STORE_OK && memcmp(&current, value, area->payload_size) == 0) return rc;
-    if (rc != FLASH_STORE_OK && rc != FLASH_STORE_ERR_CORRUPT && rc != FLASH_STORE_ERR_NOT_FOUND)
-        return rc;
-    return save_record(flash, area, value, NULL);
 }
 
 int boot_ip_record_save(flash_if_t *flash, const uint8_t octets[4])
@@ -708,14 +581,14 @@ int boot_ip_record_save(flash_if_t *flash, const uint8_t octets[4])
     if (!boot_ip_is_valid(octets)) return FLASH_STORE_ERR_PARAM;
     boot_ip_info_t value = {1U, sizeof(boot_ip_info_t), {0}};
     memcpy(value.octets, octets, sizeof(value.octets));
-    return save_app_config(flash, &s_boot_ip_area, &value);
+    return save_record(flash, &s_boot_ip_area, &value, NULL);
 }
 
 int voltage_cal_record_load(flash_if_t *flash, uint8_t *valid_mask, uint16_t gains[VOLTAGE_CAL_RAILS])
 {
     if (!valid_mask || !gains) return FLASH_STORE_ERR_PARAM;
     voltage_cal_info_t value;
-    int rc = load_record(flash, &s_voltage_cal_area, &value, NULL);
+    int rc = load_record(flash, &s_voltage_cal_area, READ_LATEST, &value, NULL);
     if (rc == FLASH_STORE_OK) {
         *valid_mask = value.valid_mask;
         memcpy(gains, value.gains, sizeof(value.gains));
@@ -729,40 +602,13 @@ int voltage_cal_record_save(flash_if_t *flash, uint8_t valid_mask, const uint16_
     voltage_cal_info_t value = {.schema_version = 2U, .struct_size = sizeof(value), .valid_mask = valid_mask};
     memcpy(value.gains, gains, sizeof(value.gains));
     if (!voltage_cal_valid(&value)) return FLASH_STORE_ERR_PARAM;
-    return save_app_config(flash, &s_voltage_cal_area, &value);
+    return save_record(flash, &s_voltage_cal_area, &value, NULL);
 }
 
 int firmware_version_load(flash_if_t *flash, firmware_version_info_t *info,
                           uint32_t *generation)
 {
-    firmware_version_legacy_t legacy;
-    uint32_t current_generation = 0U;
-    uint32_t legacy_generation = 0U;
-    if (info == NULL) return FLASH_STORE_ERR_PARAM;
-    int result = load_record(flash, &s_version_area, info, &current_generation);
-    if (result == FLASH_STORE_ERR_UNSUPPORTED || result == FLASH_STORE_ERR_PARAM) return result;
-    int old_result = load_record(flash, &s_version_legacy_area, &legacy, &legacy_generation);
-    if (old_result == FLASH_STORE_ERR_UNSUPPORTED) return old_result;
-    if (old_result == FLASH_STORE_OK && (result != FLASH_STORE_OK ||
-        generation_is_newer(legacy_generation, current_generation))) {
-        /* 只读转换：响应数据仍来自W25，不回退到编译期身份，也不写旧扇区。 */
-        memset(info, 0, sizeof(*info));
-        info->schema_version = FIRMWARE_VERSION_SCHEMA_VERSION;
-        info->struct_size = sizeof(*info);
-        info->version_major = legacy.version_major;
-        info->version_minor = legacy.version_minor;
-        info->version_patch = legacy.version_patch;
-        info->image_length = legacy.image_length;
-        info->image_crc32 = legacy.image_crc32;
-        memcpy(info->build_time_utc, legacy.build_time_utc, sizeof(info->build_time_utc));
-        memcpy(info->build_id, legacy.build_id, sizeof(info->build_id));
-        memcpy(info->target, legacy.target, sizeof(info->target));
-        current_generation = legacy_generation;
-        result = FLASH_STORE_OK;
-    }
-    if (result == FLASH_STORE_OK && generation != NULL) *generation = current_generation;
-    if (result != FLASH_STORE_OK && old_result == FLASH_STORE_ERR_IO) return old_result;
-    return result;
+    return load_record(flash, &s_version_area, READ_LATEST, info, generation);
 }
 
 int firmware_version_save(flash_if_t *flash, const firmware_version_info_t *info,
@@ -776,23 +622,7 @@ int firmware_version_save(flash_if_t *flash, const firmware_version_info_t *info
 
 int fru_info_load(flash_if_t *flash, fru_info_t *fru, uint32_t *generation)
 {
-    fru_info_t legacy;
-    uint32_t current_generation = 0U;
-    uint32_t legacy_generation = 0U;
-    int result = load_record(flash, &s_fru_area, fru, &current_generation);
-    if (result == FLASH_STORE_ERR_PARAM || result == FLASH_STORE_ERR_UNSUPPORTED) return result;
-    int old_result = fru_info_load_legacy_v1(flash, &legacy, &legacy_generation);
-    if (old_result == FLASH_STORE_ERR_UNSUPPORTED) return old_result;
-    if (old_result == FLASH_STORE_OK && (result != FLASH_STORE_OK ||
-        generation_is_newer(legacy_generation, current_generation))) {
-        /* 较新的旧格式不能被较旧v2掩盖；由查询入口完成显式迁移，绝不默认重建。 */
-        memset(fru, 0, sizeof(*fru));
-        if (generation != NULL) *generation = legacy_generation;
-        return FLASH_STORE_ERR_LEGACY;
-    }
-    if (result == FLASH_STORE_OK && generation != NULL) *generation = current_generation;
-    if (result != FLASH_STORE_OK && old_result == FLASH_STORE_ERR_IO) return old_result;
-    return result;
+    return load_record(flash, &s_fru_area, READ_LATEST, fru, generation);
 }
 
 int fru_info_save(flash_if_t *flash, const fru_info_t *fru,
@@ -807,20 +637,5 @@ int fru_info_save(flash_if_t *flash, const fru_info_t *fru,
 int fru_info_load_legacy_v1(flash_if_t *flash, fru_info_t *fru,
                             uint32_t *generation)
 {
-    fru_info_t a, b;
-    flash_record_header_t header_a, header_b;
-    if (!flash_interface_is_valid(flash) || fru == NULL) return FLASH_STORE_ERR_PARAM;
-    slot_state_t state_a = read_legacy_fru_slot(flash, FLASH_LAYOUT_FRU_SLOT_A, &a, &header_a);
-    slot_state_t state_b = read_legacy_fru_slot(flash, FLASH_LAYOUT_FRU_SLOT_B, &b, &header_b);
-    if (state_a == SLOT_UNSUPPORTED || state_b == SLOT_UNSUPPORTED) return FLASH_STORE_ERR_UNSUPPORTED;
-    if (state_a != SLOT_VALID && state_b != SLOT_VALID) {
-        if (state_a == SLOT_IO_ERROR || state_b == SLOT_IO_ERROR) return FLASH_STORE_ERR_IO;
-        return state_a == SLOT_INVALID || state_b == SLOT_INVALID
-                   ? FLASH_STORE_ERR_CORRUPT : FLASH_STORE_ERR_NOT_FOUND;
-    }
-    int use_b = state_b == SLOT_VALID && (state_a != SLOT_VALID ||
-                 generation_is_newer(header_b.generation, header_a.generation));
-    *fru = use_b ? b : a;
-    if (generation != NULL) *generation = use_b ? header_b.generation : header_a.generation;
-    return FLASH_STORE_OK;
+    return load_record(flash, &s_fru_area, READ_LEGACY_FRU, fru, generation);
 }

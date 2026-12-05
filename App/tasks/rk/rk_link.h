@@ -2,13 +2,13 @@
 #define RK_LINK_H
 
 #include "rk_execution.h"
-#include "FreeRTOS.h"
-#include "queue.h"
 #include <stdbool.h>
 
-/* 启动阶段建立的8槽队列；业务请用下面的接口，不直接清空或覆盖队列。 */
-extern QueueHandle_t rkRequestQueue;
-extern QueueHandle_t rkResponseQueue;
+/* 调度前创建两个8槽队列。工作任务独占请求接收与结果发布。 */
+int rk_link_prepare(void);
+int rk_link_take_request(rk_request_t *request);
+int rk_link_post_response(const rk_response_t *response);
+int rk_link_queues_idle(void);
 /* Shared by queue admission and the RK task when it consumes a request. */
 int rk_link_request_valid(const rk_request_t *request);
 

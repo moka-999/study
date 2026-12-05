@@ -1,5 +1,6 @@
 /* 调试TCP独立于8888业务；raw API只在lwIP线程调用，不占用额外任务栈。 */
 #include "net_console.h"
+#include "byte_ring.h"
 #include "board_network_config.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -102,8 +103,7 @@ static err_t client_receive(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_
     int fits = error == ERR_OK && length <= CONSOLE_RX_SIZE - client->rx_count;
     if (fits) {
         size_t tail = (client->rx_head + client->rx_count) % CONSOLE_RX_SIZE;
-        size_t first = CONSOLE_RX_SIZE - tail;
-        if (first > length) first = length;
+        size_t first = byte_ring_first(CONSOLE_RX_SIZE, tail, length);
         (void)pbuf_copy_partial(p, client->rx + tail, (u16_t)first, 0U);
         (void)pbuf_copy_partial(p, client->rx, (u16_t)(length - first), (u16_t)first);
         client->rx_count += length;
@@ -169,8 +169,8 @@ static void send_records(console_client_t *client)
         if (!notice && client->tx_count) {
             length = (size_t)client->tx[client->tx_head] |
                      (size_t)client->tx[(client->tx_head + 1U) % CONSOLE_TX_SIZE] << 8;
-            for (size_t i = 0U; i < length; ++i)
-                record[i] = client->tx[(client->tx_head + RECORD_HEADER_SIZE + i) % CONSOLE_TX_SIZE];
+            size_t payload = (client->tx_head + RECORD_HEADER_SIZE) % CONSOLE_TX_SIZE;
+            byte_ring_read(client->tx, CONSOLE_TX_SIZE, payload, record, length);
         }
         taskEXIT_CRITICAL();
         if (notice) length = (size_t)snprintf((char *)record, sizeof(record),
@@ -265,8 +265,7 @@ size_t net_console_read(uint32_t session, uint8_t *data, size_t capacity)
     console_client_t *client = client_by_session(session);
     if (client) {
         length = client->rx_count < capacity ? client->rx_count : capacity;
-        for (size_t i = 0U; i < length; ++i)
-            data[i] = client->rx[(client->rx_head + i) % CONSOLE_RX_SIZE];
+        byte_ring_read(client->rx, CONSOLE_RX_SIZE, client->rx_head, data, length);
         client->rx_head = (client->rx_head + length) % CONSOLE_RX_SIZE;
         client->rx_count -= length;
     }
@@ -288,8 +287,8 @@ int net_console_write(uint32_t session, const void *data, size_t length, int dro
             size_t tail = (client->tx_head + client->tx_count) % CONSOLE_TX_SIZE;
             client->tx[tail] = (uint8_t)length;
             client->tx[(tail + 1U) % CONSOLE_TX_SIZE] = (uint8_t)(length >> 8);
-            for (size_t i = 0U; i < length; ++i)
-                client->tx[(tail + RECORD_HEADER_SIZE + i) % CONSOLE_TX_SIZE] = ((const uint8_t *)data)[i];
+            size_t payload = (tail + RECORD_HEADER_SIZE) % CONSOLE_TX_SIZE;
+            byte_ring_write(client->tx, CONSOLE_TX_SIZE, payload, data, length);
             client->tx_count += length + RECORD_HEADER_SIZE;
             result = 1;
         } else if (drop) {

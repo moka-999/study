@@ -61,7 +61,13 @@ def main() -> int:
     require(actual == EXPECTED, f"pin contract mismatch\nexpected={EXPECTED}\nactual={actual}")
     require(len(set(actual.values())) == len(actual), "two signals share one pin")
 
-    source = (ROOT / "Core/Src/main.c").read_text(encoding="utf-8")
+    main_source = (ROOT / "Core/Src/main.c").read_text(encoding="utf-8")
+    board_init = (ROOT / "Core/Src/b1_board_init.c").read_text(encoding="utf-8")
+    source = re.sub(r",\s+", ", ", board_init + main_source)
+    stages = ("b1_board_begin();", "pc_power_service_configure(", "b1_board_init_devices();",
+              "board_diagnostics_boot_finish();", "osKernelInitialize()", "MX_FREERTOS_Init();", "osKernelStart()")
+    require(list(map(main_source.index, stages)) == sorted(map(main_source.index, stages)),
+            "B1 startup must establish safe rails and console before configuring services and starting the kernel")
     require("B1_PWR_4V0_EN_PIN | B1_PWR_3V3_EN_PIN, GPIO_PIN_RESET" in source,
             "PC6/PC7 must default low")
     require("B1_PWR_DDR_EN_PIN | B1_ETH_NRST_PIN" in source,
@@ -174,7 +180,8 @@ def main() -> int:
             "CubeMX baseline must reserve PA13/PA14 for SWD")
 
     board = (ROOT / "Core/Src/board_identity.c").read_text(encoding="utf-8")
-    require("BOARD_PHY_YT8512H" in board and "mac[0] = 0x02" in board,
+    mac_source = (ROOT / "Core/Src/board_mac.c").read_text(encoding="utf-8")
+    require("BOARD_PHY_YT8512H" in board and "mac[0] = 0x02" in mac_source,
             "B1 identity must select YT8512H and a local unicast MAC")
 
     # B1最终网关必须保留V2已验收的RTOS/LwIP内核，但板级PHY、MAC和复位不能照搬。
@@ -501,7 +508,9 @@ def main() -> int:
     require(all(name in rtos_source and name in task_header for name in (
         "StartTcpServerTask", "StartRkTask", "StartMonitorTask")),
             "B1正式任务未统一声明或未在RTOS初始化中接入")
-    require(all(re.search(rf"{name}\s*=\s*xQueueCreate\(\s*8U?\s*,", rtos_source)
+    rk_link = (ROOT / "App/tasks/rk/rk_link.c").read_text(encoding="utf-8")
+    require("rk_link_prepare()" in rtos_source and
+            all(re.search(rf"{name}\s*=\s*xQueueCreate\(\s*8U?\s*,", rk_link)
                 for name in ("rkRequestQueue", "rkResponseQueue")) and
             "pdPASS" in rtos_source and "Error_Handler()" in rtos_source,
             "RK业务队列必须各8槽，任务创建失败必须显式处理")
@@ -572,7 +581,8 @@ def main() -> int:
             "DMA_IT_HT" in uart_hw and "HAL_UART_RXEVENT_HT" in uart_router and
             "HAL_DMA_IRQHandler" in interrupts and "HAL_UART_IRQHandler" in interrupts,
             "B1 UART4协议和USART2日志须连续接收，USART1控制台使用NORMAL DMA")
-    console = (ROOT / "Core/Src/log_console.c").read_text(encoding="utf-8")
+    console = "\n".join((ROOT / path).read_text(encoding="utf-8") for path in (
+        "Core/Src/log_console.c", "App/tasks/console/console_input.c", "App/tasks/console/console_input.h"))
     require("uart == &huart4 ? pdMS_TO_TICKS(UART_TX_LOCK_TIMEOUT_MS) : 0U" in uart_hw and
             "uart->Init.Mode = UART_MODE_TX_RX;" in source and "huart2.TxISR = uart_tx_drain;" in uart_hw and
             "USART2.Mode=MODE_TX_RX" in (ROOT / "b1.ioc").read_text(encoding="utf-8") and
@@ -581,7 +591,7 @@ def main() -> int:
             "日志须非阻塞且隔离协议，RK调试口须双向且发送不等待，启动日志也必须经过来源选择")
     diagnostics = (ROOT / "Core/Src/board_diagnostics.c").read_text(encoding="utf-8")
     require(source.index("    MX_UART_Init();") < source.index("    MX_I2C_Init();") and
-            source.index("    board_diagnostics_boot_finish();") < source.index("    osKernelInitialize();") and
+            source.index("    board_diagnostics_boot_finish();") < source.index("osKernelInitialize()") and
             "s_boot_finished" in diagnostics and "__get_PRIMASK()" in diagnostics and
             "__get_BASEPRI()" in diagnostics and "__get_IPSR()" in diagnostics and
             "20U);" in diagnostics and "board_diagnostics_process();" in rtos_source and

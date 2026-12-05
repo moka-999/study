@@ -155,6 +155,7 @@ static void check_disabled_commands(void)
 
 void test_main(void)
 {
+    CHECK(rk_link_prepare());
     pc_dispatch_response_t response;
     power_fixture = 1;
     configure_power();

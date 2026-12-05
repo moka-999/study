@@ -9,7 +9,7 @@
 static uint8_t sectors[4][FLASH_LAYOUT_SECTOR_SIZE];
 static uint32_t writes, cut_after = UINT32_MAX;
 static int fail_read_slot = -1;
-static uint32_t total_record_length;
+static uint32_t total_record_length, reads;
 static uint32_t base_address = FLASH_LAYOUT_VOLTAGE_CAL_SLOT_A;
 static int damage_after_write;
 
@@ -20,6 +20,7 @@ static int mock_read(flash_if_t *flash, uint32_t address, uint8_t *data, uint32_
     unsigned slot = (address - base_address) / FLASH_LAYOUT_SECTOR_SIZE;
     unsigned offset = address % FLASH_LAYOUT_SECTOR_SIZE;
     assert(slot < 4U && length <= FLASH_LAYOUT_SECTOR_SIZE - offset);
+    ++reads;
     if ((int)slot == fail_read_slot) return IF_ERR;
     memcpy(data, sectors[slot] + offset, length);
     return IF_OK;
@@ -28,7 +29,8 @@ static int mock_read(flash_if_t *flash, uint32_t address, uint8_t *data, uint32_
 static int mock_write(flash_if_t *flash, uint32_t address, const uint8_t *data, uint32_t length)
 {
     (void)flash;
-    assert(address == FLASH_LAYOUT_FRU_SLOT_A || address == FLASH_LAYOUT_FRU_SLOT_B ||
+    assert(address == FLASH_LAYOUT_VERSION_SLOT_A || address == FLASH_LAYOUT_VERSION_SLOT_B ||
+           address == FLASH_LAYOUT_FRU_SLOT_A || address == FLASH_LAYOUT_FRU_SLOT_B ||
            address == FLASH_LAYOUT_BOOT_IP_SLOT_A || address == FLASH_LAYOUT_BOOT_IP_SLOT_B ||
            address == FLASH_LAYOUT_VOLTAGE_CAL_SLOT_A || address == FLASH_LAYOUT_VOLTAGE_CAL_SLOT_B);
     assert(length <= 256U);
@@ -97,6 +99,74 @@ static void test_boot_fru(flash_if_t *flash)
     before = writes;
     assert(boot_fru_prepare(flash, mac) != 0 && writes == before);
     puts("PASS: real Boot FRU defaults, 160/192 migration, torn-write retry and future format");
+}
+
+/* 固定历史 ABI 构造记录，不使用实现私有结构。 */
+static void put_record(unsigned slot, uint16_t type, uint32_t generation, const void *payload, uint32_t length)
+{
+    flash_record_header_t header;
+    memset(&header, 0xff, sizeof(header));
+    header.magic = FLASH_RECORD_MAGIC;
+    header.format_version = FLASH_RECORD_FORMAT_VERSION;
+    header.record_type = type;
+    header.generation = generation;
+    header.payload_length = length;
+    header.payload_crc32 = flash_crc32(payload, length);
+    header.header_crc32 = flash_crc32((const uint8_t *)&header, offsetof(flash_record_header_t, header_crc32));
+    memcpy(sectors[slot], &header, sizeof(header));
+    memcpy(sectors[slot] + sizeof(header), payload, length);
+}
+
+static void test_mixed_version(flash_if_t *flash)
+{
+    uint8_t old[96] = {1, 0, 96, 0, 5, 0, 6, 0, 7};
+    old[16] = 33;
+    memcpy(old + 24, "2024-01", 8);
+    memcpy(old + 64, "build5", 7);
+    memcpy(old + 80, "b1-h743", 8);
+    firmware_version_info_t current = *firmware_version_current(), loaded;
+    current.version_major = 8U;
+    base_address = FLASH_LAYOUT_VERSION_SLOT_A;
+    memset(sectors, 0xff, sizeof(sectors));
+    put_record(0, FLASH_RECORD_TYPE_FIRMWARE_VERSION, 0U, old, sizeof(old));
+    put_record(1, FLASH_RECORD_TYPE_FIRMWARE_VERSION, UINT32_MAX, &current, sizeof(current));
+    uint32_t generation = 8U;
+    reads = 0;
+    assert(firmware_version_load(flash, &loaded, &generation) == FLASH_STORE_OK);
+    assert(reads == 4U && generation == 0U && loaded.struct_size == 76U && loaded.version_major == 5U &&
+           loaded.version_minor == 6U && loaded.version_patch == 7U && loaded.image_length == 33U &&
+           strcmp(loaded.build_id, "build5") == 0 && strcmp(loaded.target, "b1-h743") == 0);
+
+    /* 新旧同代读取优先当前格式；保存同代先留 A，按代次推进到 B。 */
+    put_record(1, FLASH_RECORD_TYPE_FIRMWARE_VERSION, 0U, &current, sizeof(current));
+    assert(firmware_version_load(flash, &loaded, &generation) == FLASH_STORE_OK && loaded.version_major == 8U);
+    current.version_major = 9U;
+    reads = 0;
+    assert(firmware_version_save(flash, &current, &generation) == FLASH_STORE_OK && generation == 1U);
+    assert(reads == 6U && sectors[0][sizeof(flash_record_header_t) + 2U] == 96U);
+    fail_read_slot = 1;
+    assert(firmware_version_load(flash, &loaded, &generation) == FLASH_STORE_OK && loaded.version_major == 5U);
+    unsigned before = writes;
+    assert(firmware_version_save(flash, &current, NULL) == FLASH_STORE_ERR_IO && before == writes);
+    fail_read_slot = -1;
+    /* 未来格式即使是较旧副本也保护。 */
+    old[0] = 8;
+    put_record(0, FLASH_RECORD_TYPE_FIRMWARE_VERSION, 0U, old, sizeof(old));
+    assert(firmware_version_load(flash, &loaded, NULL) == FLASH_STORE_ERR_UNSUPPORTED);
+    assert(firmware_version_save(flash, &current, NULL) == FLASH_STORE_ERR_UNSUPPORTED && before == writes);
+    puts("PASS: mixed 76/96-byte version, generation wrap and tie, one physical scan, I/O and future format");
+}
+
+static void test_geometry(void)
+{
+    const uint32_t start = FLASH_LAYOUT_RESERVED_FIRMWARE_BASE;
+    const uint32_t end = start + FLASH_LAYOUT_RESERVED_FIRMWARE_SIZE;
+    assert(flash_layout_ota_contains(start, end - start) && flash_layout_ota_contains(end - 1U, 1U));
+    assert(!flash_layout_ota_contains(start, 0U) && !flash_layout_ota_contains(start - 1U, 1U));
+    assert(!flash_layout_ota_contains(end - 1U, 2U) && !flash_layout_ota_contains(end, 1U));
+    assert(!flash_layout_ota_contains(start, UINT32_MAX) && !flash_layout_ota_contains(UINT32_MAX, 2U));
+    assert(flash_layout_page_chunk(255U, 2U) == 1U && flash_layout_page_chunk(256U, 511U) == 256U);
+    assert(flash_layout_page_chunk(257U, 8U) == 8U);
 }
 
 int main(void)
@@ -199,5 +269,7 @@ int main(void)
     assert(ip_crc == flash_crc32(sectors[3], FLASH_LAYOUT_SECTOR_SIZE));
     puts("PASS: W25 voltage calibration v1/v2, per-rail gains, all torn writes and future records");
     test_boot_fru(&flash);
+    test_mixed_version(&flash);
+    test_geometry();
     return 0;
 }

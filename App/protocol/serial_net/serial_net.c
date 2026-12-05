@@ -12,41 +12,57 @@ static void put32(uint8_t *p, uint32_t value)
     for (i = 0; i < 4U; ++i) p[i] = (uint8_t)(value >> (8U * i));
 }
 
+static uint32_t crc32_update(uint32_t crc, const uint8_t *data, uint16_t length)
+{
+    for (uint16_t i = 0; i < length; ++i) {
+        crc ^= data[i];
+        for (unsigned bit = 0; bit < 8U; ++bit) crc = (crc >> 1) ^ ((crc & 1U) ? 0xedb88320U : 0U);
+    }
+    return crc;
+}
+
 uint32_t sn_crc32(const uint8_t *data, uint16_t length)
 {
-    uint32_t crc = 0xffffffffU;
-    unsigned int i, bit;
-    for (i = 0; i < length; ++i) {
-        crc ^= data[i];
-        for (bit = 0; bit < 8U; ++bit)
-            crc = (crc >> 1) ^ ((crc & 1U) ? 0xedb88320U : 0U);
+    return ~crc32_update(0xffffffffU, data, length);
+}
+
+typedef struct {
+    uint8_t *wire;
+    uint16_t mark, out;
+} cobs_writer_t;
+
+static void cobs_write(cobs_writer_t *w, const uint8_t *data, uint16_t length)
+{
+    for (uint16_t i = 0; i < length; ++i) {
+        if (data[i]) {
+            w->wire[w->out++] = data[i];
+            if (w->out - w->mark < 255) continue;
+        }
+        w->wire[w->mark] = (uint8_t)(w->out - w->mark);
+        w->mark = w->out++;
     }
-    return ~crc;
 }
 
 uint16_t sn_pack(const sn_frame_t *f, uint8_t *wire, uint16_t capacity)
 {
-    uint8_t raw[SN_RAW_MAX];
-    uint16_t n, i, out = 1, mark = 0;
-    uint8_t code = 1;
     if (!f || !wire || !f->session || f->length > SN_ETH_MAX || capacity < SN_WIRE_MAX)
         return 0;
-    raw[0] = SN_VERSION; raw[1] = f->op; raw[2] = f->status; raw[3] = 0;
-    put32(raw + 4, f->session); put32(raw + 8, f->sequence);
-    raw[12] = (uint8_t)f->length; raw[13] = (uint8_t)(f->length >> 8);
-    for (i = 0; i < f->length; ++i) raw[14U + i] = f->data[i];
-    n = (uint16_t)(14U + f->length);
-    put32(raw + n, sn_crc32(raw, n)); n += 4U;
-    for (i = 0; i < n; ++i) {
-        if (raw[i] == 0U) {
-            wire[mark] = code; mark = out++; code = 1;
-        } else {
-            wire[out++] = raw[i];
-            if (++code == 0xffU) { wire[mark] = code; mark = out++; code = 1; }
-        }
-    }
-    wire[mark] = code; wire[out++] = 0;
-    return out;
+    uint8_t header[14] = {SN_VERSION, f->op, f->status, 0};
+    uint8_t checksum[4];
+    put32(header + 4, f->session);
+    put32(header + 8, f->sequence);
+    header[12] = (uint8_t)f->length;
+    header[13] = (uint8_t)(f->length >> 8);
+    uint32_t crc = crc32_update(0xffffffffU, header, sizeof(header));
+    put32(checksum, ~crc32_update(crc, f->data, f->length));
+
+    cobs_writer_t writer = {wire, 0U, 1U};
+    cobs_write(&writer, header, sizeof(header));
+    cobs_write(&writer, f->data, f->length);
+    cobs_write(&writer, checksum, sizeof(checksum));
+    wire[writer.mark] = (uint8_t)(writer.out - writer.mark);
+    wire[writer.out++] = 0U;
+    return writer.out;
 }
 
 void sn_parser_reset(sn_parser_t *p)
@@ -56,7 +72,8 @@ void sn_parser_reset(sn_parser_t *p)
 
 int sn_feed(sn_parser_t *p, uint8_t byte, sn_frame_t *f)
 {
-    uint8_t raw[SN_RAW_MAX];
+    /* Removing COBS codes always leaves the decoded prefix behind the reader. */
+    uint8_t *raw = p->encoded;
     uint16_t i = 0, n = 0, used;
     if (byte != 0U) {
         if (p->used < sizeof(p->encoded)) p->encoded[p->used++] = byte;
@@ -70,11 +87,11 @@ int sn_feed(sn_parser_t *p, uint8_t byte, sn_frame_t *f)
         uint8_t code = p->encoded[i++], j;
         if (!code || (unsigned int)i + code - 1U > used) return -1;
         for (j = 1; j < code; ++j) {
-            if (n >= sizeof(raw)) return -1;
+            if (n >= SN_RAW_MAX) return -1;
             raw[n++] = p->encoded[i++];
         }
         if (code != 0xffU && i < used) {
-            if (n >= sizeof(raw)) return -1;
+            if (n >= SN_RAW_MAX) return -1;
             raw[n++] = 0;
         }
     }
@@ -96,6 +113,17 @@ static int same_request(const sn_frame_t *a, const sn_frame_t *b)
     return 1;
 }
 
+/* Only length bytes are part of a transaction, including in the replay cache. */
+static void copy_frame(sn_frame_t *to, const sn_frame_t *from)
+{
+    to->op = from->op;
+    to->status = from->status;
+    to->session = from->session;
+    to->sequence = from->sequence;
+    to->length = from->length;
+    for (uint16_t i = 0; i < from->length; ++i) to->data[i] = from->data[i];
+}
+
 int sn_server_handle(sn_server_t *s, const sn_frame_t *q, sn_frame_t *r,
                      sn_execute_t execute, void *context)
 {
@@ -106,7 +134,8 @@ int sn_server_handle(sn_server_t *s, const sn_frame_t *q, sn_frame_t *r,
     if (s->valid && s->request.session == q->session) {
         if (s->request.sequence == q->sequence) {
             if (!same_request(&s->request, q)) return -1;
-            *r = s->response; return 0;
+            copy_frame(r, &s->response);
+            return 0;
         }
         if (q->sequence != s->request.sequence + 1U) {
             /* 旧SEND可能根本未到达，显式归还不能为补序号而重发未知数据。
@@ -122,6 +151,8 @@ int sn_server_handle(sn_server_t *s, const sn_frame_t *q, sn_frame_t *r,
     }
     execute(context, q, r);
     if (r->length > SN_ETH_MAX) { r->length = 0; r->status = SN_IO_ERROR; }
-    s->request = *q; s->response = *r; s->valid = 1;
+    copy_frame(&s->request, q);
+    copy_frame(&s->response, r);
+    s->valid = 1;
     return 1;
 }

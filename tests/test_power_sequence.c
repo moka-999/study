@@ -1,6 +1,7 @@
 /* 执行真实pwr_ctrl及板级初值，只替代GPIO和DDR访问，不模拟真实电压或RK训练。 */
 #include <stddef.h>
 #include "main.h"
+#include "monitor_snapshot.h"
 #include "board_power_config.h"
 
 /* 位0/1/2分别记录PC6、PC7、PG11电平；不访问QEMU中的STM32寄存器。 */
@@ -81,6 +82,7 @@ static void verify_default_cycle(uint32_t start)
     CHECK(pwr_ctrl_is_configured());
     CHECK(pwr_ctrl_request_training_on(DDR_MEMORY_LPDDR4X, target, start) == PWR_CTRL_OK);
     CHECK(s_levels == 2U);
+    CHECK(pwr_ctrl_request_training_on(DDR_MEMORY_LPDDR4X, target, start + 1U) == PWR_CTRL_ERR_BUSY);
     pwr_ctrl_process(start + 9U);
     CHECK(s_levels == 2U && s_ddr_calls == 0U);
     pwr_ctrl_process(start + 10U);
@@ -91,6 +93,8 @@ static void verify_default_cycle(uint32_t start)
     CHECK(s_ddr_calls == 1U && pwr_ctrl_get_state() == PWR_CTRL_STATE_ON);
     pwr_ctrl_process(start + 16U);
     CHECK(s_ddr_calls == 1U);
+    CHECK(pwr_ctrl_request_on(start + 16U) == PWR_CTRL_OK);
+    CHECK(pwr_ctrl_request_training_on(DDR_MEMORY_LPDDR4X, target, start + 16U) == PWR_CTRL_ERR_BUSY);
     CHECK(pwr_ctrl_configure(&b1_power_default_timing) == PWR_CTRL_ERR_BUSY);
     CHECK(pwr_ctrl_request_off(start + 16U) == PWR_CTRL_OK);
     CHECK(s_levels == 2U);
@@ -100,8 +104,29 @@ static void verify_default_cycle(uint32_t start)
     CHECK(s_levels == 0U && pwr_ctrl_get_state() == PWR_CTRL_STATE_OFF);
 }
 
+static void verify_snapshot_age(uint32_t start)
+{
+    monitor_snapshot_t snapshot = {.power_state = PWR_CTRL_STATE_ON};
+    snapshot.memory.valid_mask = MEMORY_MONITOR_VALID_ALL;
+    monitor_snapshot_publish_time(&snapshot, start, start + 650U, start + 1000U);
+    CHECK(snapshot.memory.valid_mask == MEMORY_MONITOR_VALID_ALL && snapshot.timestamp_ms == start);
+    monitor_snapshot_t reader = snapshot;
+    monitor_snapshot_validate_read(&reader, start + 1000U, PWR_CTRL_STATE_ON);
+    CHECK(reader.memory.valid_mask == MEMORY_MONITOR_VALID_ALL);
+    monitor_snapshot_validate_read(&reader, start + 1001U, PWR_CTRL_STATE_ON);
+    CHECK(!reader.memory.valid_mask && reader.timestamp_ms == start);
+    /* A new publication can still expose the fresh current alone, together with TPS status. */
+    monitor_snapshot_publish_time(&snapshot, start, start + 650U, start + 1050U);
+    CHECK(snapshot.memory.valid_mask == (MEMORY_MONITOR_VALID_IDD | MEMORY_MONITOR_VALID_TPS_STATUS));
+    CHECK(snapshot.timestamp_ms == start + 650U);
+    monitor_snapshot_validate_read(&snapshot, start + 1050U, PWR_CTRL_STATE_OFF);
+    CHECK(!snapshot.memory.valid_mask);
+}
+
 void test_main(void)
 {
+    verify_snapshot_age(0);
+    verify_snapshot_age(UINT32_MAX - 200U);
     reset_fixture(NULL);
     CHECK(!pwr_ctrl_is_configured());
     CHECK(pwr_ctrl_request_on(0U) == PWR_CTRL_ERR_NOT_CONFIGURED && s_levels == 0U);

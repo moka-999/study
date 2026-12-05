@@ -113,6 +113,7 @@ int b1_ota_status(const ota_io_t *io, b1_ota_state_t *state)
 int b1_ota_confirm(const ota_io_t *io)
 {
     (void)io;
+    if (journal.phase != B1_OTA_TRIAL) return 0;
     ++confirms;
     journal.phase = B1_OTA_CONFIRMED;
     journal.stable = journal.candidate;

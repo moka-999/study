@@ -5,7 +5,6 @@
 #include "pc_protocol.h"
 #include "result_led.h"
 #include "task.h"
-#include "queue.h"
 #include "board_interfaces.h"
 #include "uart_router.h"
 #include "rk_link.h"
@@ -29,10 +28,6 @@
 
 /* 链接脚本为固定LwIP堆预留32KiB，其中需包含分配器元数据和对齐空间。 */
 _Static_assert(MEM_SIZE <= 30U * 1024U, "Update B1 .lwip_heap reservation before growing MEM_SIZE");
-
-/* RK串行执行，业务层通过完整请求/结果副本交换，不传递PC帧。 */
-QueueHandle_t rkRequestQueue;
-QueueHandle_t rkResponseQueue;
 
 /*
  * 默认任务在线程上下文中初始化网络，随后处理串口、两个网络调试窗口和状态快照。
@@ -100,10 +95,7 @@ void MX_FREERTOS_Init(void)
 #endif
     if (!b2_service_prepare() || !handoff_mcu_prepare()) Error_Handler();
 
-    rkRequestQueue = xQueueCreate(8, sizeof(rk_request_t));
-    rkResponseQueue = xQueueCreate(8, sizeof(rk_response_t));
-    if (!rkRequestQueue || !rkResponseQueue || !monitor_task_prepare())
-        Error_Handler();
+    if (!rk_link_prepare() || !monitor_task_prepare()) Error_Handler();
 
     /* 三路独立接收队列；只有slot0进入RK协议，另外两路只交给本地日志模块。 */
     uart_register(UART_PORT_RK_PROTOCOL, &uart4_if);

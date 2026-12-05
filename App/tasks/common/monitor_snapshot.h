@@ -16,4 +16,10 @@ typedef struct {
     int cal_storage_status;                        /* 最近一次 W25 操作返回的 FLASH_STORE 状态。 */
 } monitor_snapshot_t;
 
+/* At publication expire ADC and PAC separately and select the oldest remaining start.
+ * On retrieval an expired publication or loss of power invalidates the complete snapshot. */
+void monitor_snapshot_publish_time(monitor_snapshot_t *snapshot, uint32_t voltage_ms, uint32_t current_ms,
+                                   uint32_t now_ms);
+void monitor_snapshot_validate_read(monitor_snapshot_t *snapshot, uint32_t now_ms, pwr_ctrl_state_t current_power);
+
 #endif

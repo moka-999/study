@@ -2,6 +2,7 @@
 #include "boot_fru.h"
 #include "boot_vectors.h"
 #include "board_storage_config.h"
+#include "board_identity.h"
 #include "stm32h743xx.h"
 
 /* [0]标识，[1]阶段：1进入/2 FRU有效/3跳转/0xE1器件/0xE2记录/0xE3向量/0xE4升级恢复/0xE5异常；
@@ -23,14 +24,10 @@ void boot_main(void)
     if (boot_port_init() != 0) stop(0xE1U);
     const uint8_t *mac = NULL;
 #if defined(B1_RK_UART)
-    /* 与B1的board_mac_from_uid保持一致；仅为空白FRU提供本板身份。 */
-    uint8_t address[6] = {2U};
-    uint64_t hash = UINT64_C(1469598103934665603);
-    for (unsigned i = 0U; i < 12U; ++i) {
-        hash ^= ((const volatile uint8_t *)UID_BASE)[i];
-        hash *= UINT64_C(1099511628211);
-    }
-    for (unsigned i = 1U; i < 6U; ++i) address[i] = (uint8_t)(hash >> ((i - 1U) * 8U));
+    const volatile uint32_t *uid_registers = (const volatile uint32_t *)UID_BASE;
+    const uint32_t uid[] = {uid_registers[0], uid_registers[1], uid_registers[2]};
+    uint8_t address[6];
+    board_mac_from_uid(uid, address);
     mac = address;
 #endif
     if (boot_fru_prepare(&boot_flash, mac) != 0) stop(0xE2U);

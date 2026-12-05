@@ -6,6 +6,7 @@
  * 同一串口的发送任务共用一把互斥锁；排队成功不等于线上已经发完。
  */
 #include "uart_hw.h"
+#include "byte_ring.h"
 #include "board_interfaces.h"
 #include "main.h"
 #include "FreeRTOS.h"
@@ -149,10 +150,8 @@ static int queue_send(uart_if_t *port, uint8_t *buffer, uint16_t length,
     }
     /* 先复制到尚未发布的位置；ISR只能看到旧tail，不能抢先发送本帧。 */
     uint16_t tail = ring->tail;
-    for (uint16_t index = 0U; index < length; ++index) {
-        ring->data[tail] = buffer[index];
-        tail = (uint16_t)(tail + 1U) & (UART_TX_RING_SIZE - 1U);
-    }
+    byte_ring_write(ring->data, UART_TX_RING_SIZE, tail, buffer, length);
+    tail = (uint16_t)(tail + length) & (UART_TX_RING_SIZE - 1U);
 
     /*
      * 每次发布数据后都唤醒TXE。若只根据复制前的was_empty判断，ISR可能在

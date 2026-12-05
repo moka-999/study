@@ -12,14 +12,12 @@ import tempfile
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 
+from firmware_layout import APP_BASE, APP_MAX, APP_OFFSET, image_vectors
 from gen_firmware_manifest import parse_semantic_version
 
 
 MANIFEST = struct.Struct("<4sHHIIHHH10s32s")
-BASE = 0x08020000
-APP_OFFSET = 0x20000
 HEADER_SIZE = 128
-APP_MAX = 1920 * 1024
 
 
 def signing_key(path: Path, allow_create: bool = False):
@@ -65,13 +63,8 @@ def public_header(key):
 
 def make_header(key, app, version):
     """64 字节清单 + 64 字节原始 ECDSA 签名；镜像长度包括已初始化数据。"""
-    if not 664 <= len(app) <= APP_MAX:
-        raise ValueError("App 镜像长度超出 B1 分区")
-    stack, entry = struct.unpack_from("<II", app)
-    if (not 0x20000000 < stack <= 0x20020000 or stack & 7 or
-            not entry & 1 or not BASE + 664 <= (entry & ~1) < BASE + len(app)):
-        raise ValueError("App 向量地址与 B1 分区不符")
-    manifest = MANIFEST.pack(b"B1UP", 1, HEADER_SIZE, BASE, len(app),
+    image_vectors(app, APP_BASE, APP_MAX)
+    manifest = MANIFEST.pack(b"B1UP", 1, HEADER_SIZE, APP_BASE, len(app),
                              *parse_semantic_version(version), b"b1-h743", hashlib.sha256(app).digest())
     r, s = utils.decode_dss_signature(key.sign(manifest, ec.ECDSA(hashes.SHA256())))
     return manifest + r.to_bytes(32, "big") + s.to_bytes(32, "big")
@@ -97,7 +90,7 @@ def signed_elf(path: Path, header: bytes) -> bytearray:
     if len(matches) != 1:
         raise ValueError("需要唯一的 .ota_factory 出厂清单节")
     _, kind, flags, address, offset, size, *_ = matches[0]
-    if (kind != 1 or not flags & 2 or address != BASE - HEADER_SIZE or
+    if (kind != 1 or not flags & 2 or address != APP_BASE - HEADER_SIZE or
             size != HEADER_SIZE or len(header) != size or offset + size > len(elf)):
         raise ValueError("出厂清单节的类型、地址、长度或文件范围无效")
     elf[offset:offset + size] = header

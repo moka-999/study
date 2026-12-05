@@ -5,6 +5,7 @@
 #include "pwr_ctrl.h"
 #include "rk_link.h"
 #include "rk_trace.h"
+#include "FreeRTOS.h"
 #include "task.h"
 #include "uart_router.h"
 #include <stdbool.h>

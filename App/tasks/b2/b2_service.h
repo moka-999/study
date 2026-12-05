@@ -9,7 +9,7 @@ typedef struct {
     uint8_t site_id;   /* 与当前生效IP配对；首次配置前读取本板槽位。 */
 } b2_service_reply_t;
 
-/** 调度前创建两个单槽队列；1成功，0内存不足。只调用一次。 */
+/** 调度前创建两个单槽队列；1成功，0内存不足。重复调用只补建缺少的队列。 */
 int b2_service_prepare(void);
 /** 仅B2任务调用；交由TCP任务顺序执行并等待结果，绝不在本任务直接改lwIP/PC状态。 */
 void b2_service_exchange(const b2_request_t *request, b2_service_reply_t *reply);

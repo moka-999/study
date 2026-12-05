@@ -4,7 +4,6 @@
  */
 #include "FreeRTOS.h"
 #include "task.h"
-#include "queue.h"
 #include "uart_router.h"
 #include "handoff_mcu.h"
 #include "handoff_rk.h"
@@ -153,17 +152,16 @@ static void finish_request(rk_response_status_t status)
  */
 static void deliver_result(void)
 {
-    if (rkResponseQueue == NULL) return;
     //是否有要交付的结果
     if (s_pending.delivery) {
-        if (xQueueSend(rkResponseQueue, &s_pending.response, 0U) != pdTRUE) return;
+        if (!rk_link_post_response(&s_pending.response)) return;
         s_pending.delivery = 0U;
     }
     // 是否有待交付的恢复事件；先交付原超时响应，再通知等待状态已解除。
     if (s_pending.recovered) {
         s_pending.recovered = 0U;
         finish_request(RK_RESPONSE_RECOVERED);
-        if (xQueueSend(rkResponseQueue, &s_pending.response, 0U) == pdTRUE) {
+        if (rk_link_post_response(&s_pending.response)) {
             s_pending.delivery = 0U;
         }
     }
@@ -329,15 +327,14 @@ static void process_request(void)
         return;
     }
     // 没有在途等待后，仍须确认旧响应/恢复事件已交付且队列可用，才能取新请求。
-    if (s_pending.delivery || s_pending.recovered ||
-        rkRequestQueue == NULL || rkResponseQueue == NULL) return;
+    if (s_pending.delivery || s_pending.recovered) return;
     if (timing_gap_active()) return;
     s_timing_gap = 0U;
     if (rk_timing_readback_poll(RK_READBACK_STARTUP)) return;
     //准备新的请求
     rk_request_t request;
     // 从队列中获取新的请求 并保存
-    if (xQueueReceive(rkRequestQueue, &request, 0U) != pdTRUE) return;
+    if (!rk_link_take_request(&request)) return;
     memset(&s_pending, 0, sizeof(s_pending));
     s_pending.request = request;
     // 检查请求的算法号是否有效，以及超时时间是否合理
@@ -400,8 +397,7 @@ static void process_power_off(void)
         else finish_request(RK_RESPONSE_POWER_OFF);
     }
     deliver_result();
-    if (!s_pending.delivery && !s_pending.recovered && rkRequestQueue != NULL &&
-        xQueueReceive(rkRequestQueue, &s_pending.request, 0U) == pdTRUE) {
+    if (!s_pending.delivery && !s_pending.recovered && rk_link_take_request(&s_pending.request)) {
         s_pending.sequence = 0U;
         finish_request(RK_RESPONSE_POWER_OFF);
     }
@@ -465,11 +461,9 @@ void rk_task_handoff_heartbeat(void)
 int rk_task_handoff_idle(void)
 {
     taskENTER_CRITICAL();
-    int idle = s_stop == RK_STOP_NONE && !rk_timing_readback_busy() &&
-        !rk_timing_readback_manual_pending() &&
-        !s_pending.waiting && !s_pending.delivery && !s_pending.recovered &&
-        rkRequestQueue && rkResponseQueue && uxQueueMessagesWaiting(rkRequestQueue) == 0U &&
-        uxQueueMessagesWaiting(rkResponseQueue) == 0U && !timing_gap_active();
+    int idle = s_stop == RK_STOP_NONE && !rk_timing_readback_busy() && !rk_timing_readback_manual_pending() &&
+               !s_pending.waiting && !s_pending.delivery && !s_pending.recovered && rk_link_queues_idle() &&
+               !timing_gap_active();
     taskEXIT_CRITICAL();
     return idle;
 }
@@ -479,10 +473,9 @@ int rk_task_handoff_idle(void)
 static void reject_handoff_requests(void)
 {
     deliver_result();
-    if (s_pending.waiting || s_pending.delivery || s_pending.recovered ||
-        rkRequestQueue == NULL || rkResponseQueue == NULL) return;
+    if (s_pending.waiting || s_pending.delivery || s_pending.recovered) return;
     rk_request_t request;
-    if (xQueueReceive(rkRequestQueue, &request, 0U) != pdTRUE) return;
+    if (!rk_link_take_request(&request)) return;
     memset(&s_pending, 0, sizeof(s_pending));
     s_pending.request = request;
     s_timing_gap = 0U;
@@ -503,8 +496,10 @@ static int process_stop(tlv_sm_t *stream)
     if (s_stop == RK_STOP_READY) return 1;
     rk_idd_power_off();
     rk_timing_readback_cancel();
-    while (xQueueReceive(rkRequestQueue, &s_pending.request, 0U) == pdTRUE) { }
-    while (xQueueReceive(rkResponseQueue, &s_pending.response, 0U) == pdTRUE) { }
+    while (rk_link_take_request(&s_pending.request)) {
+    }
+    while (rk_link_receive(&s_pending.response)) {
+    }
     memset(&s_pending, 0, sizeof(s_pending));
     s_timing_gap = 0U;
     tlv_sm_reset(stream);

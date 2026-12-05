@@ -2,7 +2,31 @@
 
 基线为 `app-b1` 的 `8d76af6`，目标板为 STM32H743IIT6 B1。Windows 验收命令为 `.\tools\dev.ps1 check`。第一批统一 Boot 名称、DDR 电压能力和 0006 编码，并将离线验收从单机目录中独立出来。本次在同一基线上继续改造业务、通信、硬件适配及测试入口。[第一批记录](acceptance_batch1.md)
 
-## 状态和接口归属
+## 本轮全工程重构
+
+固件入口保留原启动顺序。`Core/Src/b1_board_init.c` 集中时钟、安全引脚、外设及上电默认值。Boot 与 App 使用同一个 UID 派生 MAC 函数。PC、RK、B2 和串口网卡各自保留协议入口，编解码与纯业务 C 文件可在没有 HAL、FreeRTOS、lwIP 和 cJSON 头文件的环境中编译。[协议与任务入口](../App/protocol/README.md)
+
+| 后续改动 | 实现位置 | 对应回归入口 |
+|---|---|---|
+| 测试轮次、重连、停止、结果交付 | `App/protocol/pc/test_round.c`、`test_stop.c`、`pc_test_service.c` | `verify_pc_business.py --all-configs`、`verify_pc_start_c.py` |
+| B2 的 0004 应答和重发、RK 的字节流与队列 | `App/tasks/b2`、`App/protocol/b2`、`App/tasks/rk`、`App/protocol/rk` | `verify_b2_station.py`、`verify_rk_transaction.py` |
+| EDK 网络交接、串口与 TCP 调试输入 | `App/tasks/net_handoff` 管理会话与网桥，`App/tasks/console` 管理输入和调试连接 | `verify_console_handoff.py`，覆盖共享及独占 IP |
+| 0602 的有效位与采样时间、电源和任务活性 | `monitor_snapshot.c` 管理快照时效，`pwr_ctrl.c` 管理电源状态，`task_watchdog.c` 监督任务 | `verify_power_sequence.py`、`verify_watchdog.py` |
+| W25 双槽记录、升级镜像、首刷工具 | `BSP/Flash/flash_layout.c`、`BSP/Flash/b1_ota.c`、`boot/`、`tools/firmware_layout.py` | `verify_boot_ip_record.py`、`verify_b1_ota_boot.py`、`verify_b1_ota_image.py`、`test_direct_flash.py` |
+
+### 业务兼容对照
+
+- 直接对原始 `app-b1`（`8d76af6`）执行相同的 B2 SPI 请求，检查应答原始字节、重复包、同 Seq 不同内容、重新上线、改址和灯态调用。保留原改址条件，断线后整轮仍打开、当前操作空闲时可重新分配测试机地址。
+- 原始分支与本轮的 PC 编解码分别处理 37 组开始请求、10 个结果包。9,369 字节的对照输出相同。原始电源时序用例分别链接两份生产实现通过。RK 固定报文、CRC、接收分段、超时和看门狗的 tick 回绕用例也在两份实现上通过。
+- 对上轮重构 `dca072a` 与本轮，在相同板级替身及九种配置下逐条比对了 758 个 PC 完整报文、2,333 条状态记录和 878 个外部动作。报文的头、Seq 和 JSON 相同，动作顺序相同。
+- 直接对原始分支逐字节比较了 4,545 组串口网卡帧，以及 9,216 组 W25 双槽场景的返回码、输出、代次、写入槽和写入内容。Boot 和 App 的旧 MAC 算法也对 8,192 个 UID 作了交叉核对。
+- 全量验收从仓库根目录运行 `powershell -ExecutionPolicy Bypass -File tools/dev.ps1 check`。随仓库的 21 套检查覆盖构建、镜像签名、软件接口及设备替身。上述枚举差分是本次额外实测。
+
+### 本轮资源
+
+同一 Windows 路径、GNU Arm 13.3.1、Debug 配置，比较 `dca072a` 和本轮。App Flash 从 360,560 降至 358,496 字节，合并 BIN 从 491,632 降至 489,568 字节，DTCM 从 94,240 降至 93,136 字节。两版的 AXI SRAM 都为 328,928 字节。另用 Cortex-M7 `-Os -fstack-usage` 比较函数自身静态栈，`sn_pack` 从 1,560 降至 56 字节，`sn_feed` 从 1,568 降至 32 字节，`test_poll` 从 536 降至 176 字节。任务栈高水位需在实板运行时测量。
+
+## 前两轮状态和接口归属
 
 | 状态或资源 | 维护位置 | 调用契约 |
 |---|---|---|

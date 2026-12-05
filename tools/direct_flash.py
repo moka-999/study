@@ -11,9 +11,7 @@ import struct
 import subprocess
 import zlib
 
-FLASH_BASE = 0x08000000
-FLASH_SIZE = 2 * 1024 * 1024
-APP_OFFSET = 128 * 1024
+from firmware_layout import APP_BASE, APP_MAX, APP_OFFSET, FLASH_BASE, FLASH_SIZE, image_vectors
 
 
 def check_image(image: Path, target: str) -> bytes:
@@ -24,18 +22,12 @@ def check_image(image: Path, target: str) -> bytes:
         raise RuntimeError('镜像板型不匹配，禁止下载')
     if manifest.get('image_length') != len(data) or manifest.get('image_crc32') != f'0x{zlib.crc32(data):08X}':
         raise RuntimeError('BIN与清单长度/CRC不一致，请重新构建')
-    if not APP_OFFSET + 664 <= len(data) <= FLASH_SIZE:
-        raise RuntimeError('镜像必须包含128KiB Boot区及完整App向量，总长不超过2MiB')
-    stack, entry = struct.unpack_from('<II', data)
-    if not 0x20000000 < stack <= 0x20020000 or stack % 8:
-        raise RuntimeError('初始栈不在DTCM或未按8字节对齐')
-    if not entry & 1 or not FLASH_BASE + 664 <= (entry & ~1) < FLASH_BASE + APP_OFFSET:
-        raise RuntimeError('复位入口不在Boot首扇区')
-    app_stack, app_entry = struct.unpack_from('<II', data, APP_OFFSET)
-    if not 0x20000000 < app_stack <= 0x20020000 or app_stack % 8:
-        raise RuntimeError('App初始栈不在DTCM或未按8字节对齐')
-    if not app_entry & 1 or not FLASH_BASE + APP_OFFSET + 664 <= (app_entry & ~1) < FLASH_BASE + len(data):
-        raise RuntimeError('App入口不在当前合并镜像内')
+    view = memoryview(data)
+    try:
+        _, entry = image_vectors(view[:APP_OFFSET], FLASH_BASE, APP_OFFSET)
+        image_vectors(view[APP_OFFSET:], APP_BASE, APP_MAX)
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
     # 单看BIN无法识别链接偏移；同时核验ELF的装载地址及实际字节。
     elf = image.with_suffix('.elf').read_bytes()
     if len(elf) < 52 or elf[:7] != b'\x7fELF\x01\x01\x01' or struct.unpack_from('<H', elf, 18)[0] != 40:

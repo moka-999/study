@@ -90,7 +90,7 @@ set(ota_public "${CMAKE_BINARY_DIR}/ota-key/b1_ota_public_key.h")
 execute_process(COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/ota_package.py"
     public --key "${ota_key}" --public-header "${ota_public}" ${ota_key_init}
     COMMAND_ERROR_IS_FATAL ANY)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ota_key}" tools/ota_package.py)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ota_key}" tools/ota_package.py tools/firmware_layout.py tools/gen_firmware_manifest.py)
 
 # B1版本身份由构建系统统一生成，保持与V2验收格式完全一致。
 set(FIRMWARE_VERSION_MAJOR 0 CACHE STRING "Firmware semantic version major")
@@ -139,12 +139,78 @@ set(LWIP_SOURCES
     ${LWIP_DIR}/system/OS/sys_arch.c
 )
 
+# Portable targets compile without the STM32, FreeRTOS, lwIP or JSON headers.
+add_library(b1_crc STATIC
+    App/protocol/common/crc.c
+)
+target_include_directories(b1_crc PUBLIC App/protocol/common)
+target_compile_options(b1_crc PRIVATE -Werror)
+
+add_library(b1_rk_codec STATIC
+    App/protocol/rk/frame.c
+    App/protocol/rk/idd_session.c
+    App/protocol/rk/state_machine.c
+)
+target_include_directories(b1_rk_codec PUBLIC App/protocol/rk)
+target_compile_options(b1_rk_codec PRIVATE -Werror)
+target_link_libraries(b1_rk_codec PRIVATE b1_crc)
+
+add_library(b1_b2_codec STATIC
+    App/protocol/b2/b2_protocol.c
+    App/protocol/b2/b2_state_machine.c
+)
+target_include_directories(b1_b2_codec PUBLIC App/protocol/b2)
+target_compile_options(b1_b2_codec PRIVATE -Werror)
+target_link_libraries(b1_b2_codec PRIVATE b1_crc)
+
+add_library(b1_serial_codec STATIC
+    App/protocol/serial_net/serial_net.c
+    App/protocol/serial_net/ip_guard.c
+)
+target_include_directories(b1_serial_codec PUBLIC App/protocol/serial_net)
+target_compile_options(b1_serial_codec PRIVATE -Werror)
+
+add_library(b1_pc_stream STATIC
+    App/protocol/pc/pc_state_machine.c
+)
+target_include_directories(b1_pc_stream PUBLIC App/protocol/pc)
+target_compile_options(b1_pc_stream PRIVATE -Werror)
+
+add_library(b1_devices STATIC
+    BSP/AD7124/ad7124.c
+    BSP/MCP4725/mcp4725.c
+    BSP/PAC1934/pac1934.c
+    BSP/TPS62868/tps62868.c
+)
+target_include_directories(b1_devices PUBLIC HAL_Drv BSP/AD7124 BSP/MCP4725 BSP/PAC1934 BSP/TPS62868)
+target_compile_options(b1_devices PRIVATE -Werror)
+
+# Keep the services free of HAL, FreeRTOS, lwIP and cJSON headers at build time.
+# Their board ports are supplied by the final application.
+add_library(b1_services OBJECT
+    App/protocol/pc/pc_test_service.c
+    App/protocol/pc/pc_power_service.c
+    App/protocol/pc/pc_site_control.c
+    App/protocol/pc/test_round.c
+    App/protocol/pc/test_stop.c
+    App/tasks/common/monitor_snapshot.c
+)
+target_include_directories(b1_services PRIVATE
+    App/protocol/pc App/protocol/rk App/protocol/b2 App/tasks/b2 App/tasks/rk
+    App/tasks/common App/tasks/net_handoff App/diagnostics Core/Inc HAL_Drv
+    BSP/PAC1934 BSP/AD7124 BSP/Flash
+)
+target_compile_options(b1_services PRIVATE -Werror)
+
 add_executable(b1
     Core/Src/main.c
+    Core/Src/b1_board_init.c
     Core/Src/board_identity.c
+    Core/Src/board_mac.c
     Core/Src/result_led.c
     Core/Src/log_console.c
     App/tasks/console/net_console.c
+    App/tasks/console/console_input.c
     Core/Src/board_diagnostics.c
     Core/Src/freertos.c
     Core/Src/ethernet_board.c
@@ -172,7 +238,6 @@ add_executable(b1
     App/protocol/pc/pc_protocol.c
     App/protocol/pc/pc_request_fields.c
     App/protocol/pc/pc_request_schema.c
-    App/protocol/pc/pc_state_machine.c
     App/protocol/pc/pc_command_response.c
     App/protocol/pc/pc_device_commands.c
     App/protocol/pc/pc_session.c
@@ -183,23 +248,16 @@ add_executable(b1
     App/protocol/pc/pc_tester_info.c
     App/protocol/pc/pc_test_message.c
     App/protocol/pc/pc_shmoo.c
-    App/protocol/pc/pc_site_control.c
-    App/protocol/pc/pc_test_service.c
     App/protocol/pc/pc_test_adapter.c
     Core/Src/b1_power_board.c
     Core/Src/b1_test_board.c
-    App/protocol/pc/pc_power_service.c
-    App/protocol/common/crc.c
-    App/protocol/serial_net/serial_net.c
-    App/protocol/serial_net/ip_guard.c
     App/protocol/serial_net/net_mux.c
     App/tasks/net_handoff/handoff_state.c
     App/tasks/net_handoff/handoff_mcu.c
-    App/protocol/rk/frame.c
-    App/protocol/rk/idd_session.c
-    App/protocol/rk/state_machine.c
+    App/tasks/net_handoff/handoff_bridge.c
     App/tasks/pc/tcp_task.c
     App/tasks/pc/b1_maintenance.c
+    App/tasks/rk/rk_rx_clock.c
     App/tasks/rk/rk_task.c
     App/tasks/rk/rk_timing_readback.c
     App/tasks/rk/rk_idd.c
@@ -209,19 +267,13 @@ add_executable(b1
     App/tasks/common/config_save.c
     App/tasks/common/monitor_voltage_cal.c
     App/tasks/common/task_watchdog.c
-    App/protocol/b2/b2_protocol.c
-    App/protocol/b2/b2_state_machine.c
     App/tasks/b2/b2_service.c
     App/tasks/b2/b2_task.c
     HAL_Drv/b2_spi.c
     HAL_Drv/b2_board.c
     HAL_Drv/network_config.c
-    BSP/AD7124/ad7124.c
-    BSP/TPS62868/tps62868.c
-    BSP/PAC1934/pac1934.c
     BSP/Flash/flash_bsp.c
     BSP/Flash/flash_layout.c
-    BSP/MCP4725/mcp4725.c
     Middlewares/Third_Party/cJSON/cJSON.c
     Core/Src/stm32h7xx_it.c
     Core/Src/system_stm32h7xx.c
@@ -288,7 +340,7 @@ set_property(SOURCE BSP/Flash/flash_layout.c APPEND PROPERTY COMPILE_DEFINITIONS
     FIRMWARE_BUILD_ID="${CMAKE_BUILD_TYPE}"
     FIRMWARE_TARGET="b1-h743"
 )
-target_link_libraries(b1 m)
+target_link_libraries(b1 PRIVATE b1_services b1_rk_codec b1_b2_codec b1_serial_codec b1_pc_stream b1_devices b1_crc m)
 # cJSON用浮点格式化及回读校验输出小数；newlib-nano默认不链接这两项。
 target_link_options(b1 PRIVATE -Wl,-Map=b1.map -Wl,-u,_printf_float -Wl,-u,_scanf_float)
 set_target_properties(b1 PROPERTIES ADDITIONAL_CLEAN_FILES b1.map)
@@ -311,7 +363,8 @@ add_custom_command(TARGET b1 POST_BUILD
     COMMENT "生成 B1 签名网络升级包、合并镜像和版本清单"
     VERBATIM
 )
-set_property(TARGET b1 APPEND PROPERTY LINK_DEPENDS "${ota_public}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/ota_package.py")
+set_property(TARGET b1 APPEND PROPERTY LINK_DEPENDS "${ota_public}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/ota_package.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tools/firmware_layout.py" "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_firmware_manifest.py")
 
 # 最终ELF/BIN同时包含精简Boot和单App。
 include(boot/minimal_boot.cmake)

@@ -1,5 +1,6 @@
 /* QEMU离线验证真实槽位读取代码；仅把GPIOB寄存器替换为内存，不访问板卡。 */
 #include "stm32h7xx_hal.h"
+#include <string.h>
 
 static GPIO_TypeDef s_gpio_b;
 #undef GPIOB
@@ -31,6 +32,13 @@ void test_abort(void)
 
 void test_main(void)
 {
+    /* 非对称 UID 可辨识寄存器顺序和每字节顺序，期望值来自原 Boot/App 的已发布算法。 */
+    const uint32_t uid[] = {0x12345678U, 0x90ABCDEFU, 0x11223344U};
+    const uint8_t expected[] = {0x02, 0x04, 0x69, 0x92, 0x98, 0x6F};
+    uint8_t mac[6];
+    board_mac_from_uid(uid, mac);
+    if (memcmp(mac, expected, sizeof(mac)) != 0) test_abort();
+
     const uint32_t noise[] = {0U, 0xFFC7U, 0xAA87U, 0xFFFFFFFFU};
     for (uint32_t slot = 0U; slot < 8U; ++slot) {
         for (uint32_t index = 0U; index < sizeof(noise) / sizeof(noise[0]); ++index) {
@@ -45,6 +53,6 @@ void test_main(void)
     /* 全高是合法槽位7；随后全低必须立即读回0，不能沿用之前的缓存。 */
     s_gpio_b.IDR = 0U;
     if (board_slot_code() != 0U) test_abort();
-    message("PASS: actual B1 slot reader, 32 pin patterns and live read\n");
+    message("PASS: actual B1 slot reader, 32 pin patterns, live read and shared Boot/App MAC\n");
     finish(0U);
 }

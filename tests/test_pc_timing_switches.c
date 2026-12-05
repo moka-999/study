@@ -326,6 +326,44 @@ static void test_offline_preparation(void)
     }
 }
 
+/* A disconnected chip report is retried under the new sequence. Once confirmed it
+ * stays delivered. 0104 and 0107 can then join one shutdown and receive separate replies. */
+static void test_round_reconnect_and_joined_stop(void)
+{
+    configure_power();
+    pc_dispatch_response_t first, replay;
+    round_command(PC_COMMAND_ROUND_BEGIN, "{}", "completed", NULL);
+    observe_round_chip_info(1024);
+    CHECK(pc_dispatch_next_response(2, &first) == PC_DISPATCH_RESPONSE_READY);
+    cJSON_Delete(decode(&first, PC_COMMAND_CHIP_INFO, 2));
+    pc_dispatch_disconnected();
+    CHECK(pc_dispatch_next_response(1, &replay) == PC_DISPATCH_RESPONSE_READY);
+    cJSON_Delete(decode(&replay, PC_COMMAND_CHIP_INFO, 1));
+    CHECK(first.length == replay.length);
+    CHECK(!memcmp(first.data + PC_PROTOCOL_HEADER_SIZE, replay.data + PC_PROTOCOL_HEADER_SIZE,
+                  first.length - PC_PROTOCOL_HEADER_SIZE));
+    pc_dispatch_response_sent(replay.command_id);
+    pc_dispatch_disconnected();
+    CHECK(pc_dispatch_next_response(1, &first) == PC_DISPATCH_NO_RESPONSE);
+
+    round_command(PC_COMMAND_START_TEST, COLD_START, "accepted", NULL);
+    CHECK(dispatch(PC_COMMAND_STOP_TEST, "{}", 2, &first) == PC_DISPATCH_NO_RESPONSE);
+    CHECK(dispatch(PC_COMMAND_ROUND_END, "{\"failChips\":[]}", 3, &first) == PC_DISPATCH_NO_RESPONSE);
+    step_power(0);
+    stop_ready = 1;
+    step_power(10);
+    const uint16_t commands[] = {PC_COMMAND_STOP_TEST, PC_COMMAND_ROUND_END};
+    for (unsigned i = 0; i < 2; ++i) {
+        CHECK(pc_dispatch_next_response(4 + i, &first) == PC_DISPATCH_RESPONSE_READY);
+        cJSON *body = decode(&first, PC_COMMAND_COMMAND_RESP, 4 + i);
+        number_is(body, "requestCommandId", commands[i]);
+        string_is(body, "status", "completed");
+        cJSON_Delete(body);
+    }
+    CHECK(!pc_test_service_busy() && !stop_requested);
+    CHECK(pc_dispatch_next_response(6, &first) == PC_DISPATCH_NO_RESPONSE);
+}
+
 static void test_stop_during_prepare(void)
 {
     pc_dispatch_response_t response;
@@ -447,6 +485,7 @@ static void test_console_commands(void)
 
 void test_main(void)
 {
+    CHECK(rk_link_prepare());
     power_fixture = 1;
     test_console_commands();
     round_begin();
@@ -500,6 +539,7 @@ void test_main(void)
     round_begin();
     test_stop_during_prepare();
     round_command(PC_COMMAND_ROUND_END, "{\"failChips\":[]}", "completed", NULL);
+    test_round_reconnect_and_joined_stop();
     test_shmoo_rk_failure();
     check_scan_backpressure();
     message("PASS: PC RK service timing switches, FUNC/PARA/SLT, 15 settings, default frequency, cold reuse and validation\n");

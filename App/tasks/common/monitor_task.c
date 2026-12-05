@@ -55,7 +55,6 @@ static idd_metric_stats_t s_func_vbus[MEMORY_MONITOR_RAIL_COUNT]; /* 窗口内�
 #define MONITOR_ADC_POLL_MS       10U
 #define MONITOR_STATUS_PERIOD_MS 1000U
 #define MONITOR_INIT_RETRY_MS    1000U
-#define MONITOR_SAMPLE_STALE_MS  1000U
 #define MONITOR_IDLE_DELAY_MS    20U
 
 static void monitor_wait_ms(uint32_t milliseconds)
@@ -323,11 +322,9 @@ int monitor_get_latest(monitor_snapshot_t *snapshot)
     available = s_has_snapshot;
     if (available) *snapshot = s_latest;
     taskEXIT_CRITICAL();
-    if (available &&
-        (pwr_ctrl_get_state() != PWR_CTRL_STATE_ON ||
-         (uint32_t)(HAL_GetTick() - snapshot->timestamp_ms) > MONITOR_SAMPLE_STALE_MS)) {
-        /* 任务阻塞或刚下电时，不把最后一次成功值冒充当前有效测量。 */
-        snapshot->memory.valid_mask = 0U;
+    if (available) {
+        pwr_ctrl_state_t power = pwr_ctrl_get_state();
+        monitor_snapshot_validate_read(snapshot, power == PWR_CTRL_STATE_ON ? HAL_GetTick() : 0U, power);
     }
     return available;
 }
@@ -350,31 +347,89 @@ static void feed_sample_group(const memory_monitor_sample_t *sample,
     monitor_publish_sample(sample, group, begin_ms, end_ms);
 }
 
-/* 0602仍使用单一sampleAgeMs，取两组有效测量中较老的采集起点，避免假刷新。 */
-static void update_snapshot_age(monitor_snapshot_t *snapshot, uint32_t voltage_ms,
-                                uint32_t current_ms, uint32_t now_ms)
+/* All three device groups run under the same I/O mutex, in PAC, ADC, TPS order. */
+typedef struct {
+    uint32_t last_init_ms, last_adc_ms, last_status_ms;
+    uint32_t voltage_ms, current_ms;
+    uint8_t was_on;
+} monitor_schedule_t;
+
+static void sample_pac(monitor_snapshot_t *snapshot, monitor_schedule_t *schedule, uint8_t ready_groups)
 {
-    uint32_t age_ms = 0U;
-    const uint8_t groups[] = {MEMORY_MONITOR_VALID_VOLTAGE, MEMORY_MONITOR_VALID_IDD};
-    const uint32_t times[] = {voltage_ms, current_ms};
-    for (unsigned i = 0U; i < 2U; ++i) {
-        if ((snapshot->memory.valid_mask & groups[i]) == 0U) continue;
-        uint32_t group_age_ms = (uint32_t)(now_ms - times[i]);
-        if (group_age_ms > MONITOR_SAMPLE_STALE_MS) {
-            snapshot->memory.valid_mask &= (uint8_t)~groups[i];
-        } else if (group_age_ms > age_ms) {
-            age_ms = group_age_ms;
-        }
+    /* PAC保留完整转换精度、REFRESH_V稳定等待及配置回读检查。 */
+    if ((ready_groups & MEMORY_MONITOR_VALID_IDD) != 0U) {
+        uint32_t begin_ms = HAL_GetTick();
+        (void)memory_monitor_read_current(&s_monitor, &snapshot->memory);
+        if ((snapshot->memory.valid_mask & MEMORY_MONITOR_VALID_IDD) != 0U) schedule->current_ms = begin_ms;
+        feed_sample_group(&snapshot->memory, MEMORY_MONITOR_VALID_IDD, begin_ms);
+    } else {
+        snapshot->memory.valid_mask &= (uint8_t)~MEMORY_MONITOR_VALID_IDD;
     }
-    snapshot->timestamp_ms = now_ms - age_ms;
+}
+
+static void sample_voltage(monitor_snapshot_t *snapshot, monitor_schedule_t *schedule, uint8_t ready_groups)
+{
+    uint32_t now_ms = HAL_GetTick();
+    int voltage_due = (ready_groups & MEMORY_MONITOR_VALID_VOLTAGE) != 0U &&
+                      (uint32_t)(now_ms - schedule->last_adc_ms) >= MONITOR_ADC_POLL_MS;
+    /* 从本次 AD 首次轮询到最后一轨到齐，只累计同一扫描内的 PAC 新读数。 */
+    if (voltage_due || s_monitor.voltage_collecting) monitor_cal_observe_pac(&snapshot->memory, now_ms);
+    if (voltage_due) {
+        uint32_t begin_ms = now_ms;
+        int result = memory_monitor_poll_voltage(&s_monitor, &snapshot->memory, now_ms, &begin_ms);
+        schedule->last_adc_ms = HAL_GetTick();
+        if (result != 0) {
+            if (result > 0) {
+                schedule->voltage_ms = begin_ms;
+                const uint16_t *nominal = ddr_power_nominal_targets();
+                uint16_t avg_mv[4];
+                const uint16_t *reference = NULL;
+                /* 常规 PAC 读数与均值共用本轮 REFRESH_V，整个事务持有采样锁。 */
+                if (nominal && (snapshot->memory.valid_mask & MEMORY_MONITOR_VALID_IDD) &&
+                    monitor_cal_needs_pac_avg() && pac1934_read_latched_vbus_avg(&s_monitor.pac, avg_mv) == IF_OK)
+                    reference = avg_mv;
+                monitor_cal_apply_ad(snapshot, begin_ms, schedule->last_adc_ms, nominal, reference);
+            } else {
+                monitor_cal_reset_candidates();
+            }
+            feed_sample_group(&snapshot->memory, MEMORY_MONITOR_VALID_VOLTAGE, begin_ms);
+        }
+    } else if ((ready_groups & MEMORY_MONITOR_VALID_VOLTAGE) == 0U) {
+        snapshot->memory.valid_mask &= (uint8_t)~MEMORY_MONITOR_VALID_VOLTAGE;
+        monitor_cal_reset_candidates();
+    }
+}
+
+static void sample_powered(monitor_snapshot_t *snapshot, monitor_schedule_t *schedule)
+{
+    uint32_t now_ms = HAL_GetTick();
+    if (!schedule->was_on || (uint32_t)(now_ms - schedule->last_init_ms) >= MONITOR_INIT_RETRY_MS) {
+        /* 初始化失败限频重试；就绪器件不会被另一器件的故障重置。 */
+        (void)memory_monitor_init(&s_monitor);
+        schedule->last_init_ms = HAL_GetTick();
+    }
+    if (!schedule->was_on) {
+        schedule->last_adc_ms = HAL_GetTick() - MONITOR_ADC_POLL_MS;
+        schedule->last_status_ms = HAL_GetTick() - MONITOR_STATUS_PERIOD_MS;
+        schedule->was_on = 1U;
+    }
+
+    uint8_t ready_groups = memory_monitor_ready_groups(&s_monitor);
+    sample_pac(snapshot, schedule, ready_groups);
+    sample_voltage(snapshot, schedule, ready_groups);
+
+    now_ms = HAL_GetTick();
+    if ((uint32_t)(now_ms - schedule->last_status_ms) >= MONITOR_STATUS_PERIOD_MS) {
+        /* TPS读清状态独立低频读取，不在每个电流样本后重复访问三颗器件。 */
+        (void)memory_monitor_read_status(&s_monitor, &snapshot->memory);
+        schedule->last_status_ms = HAL_GetTick();
+    }
 }
 
 void StartMonitorTask(void *argument)
 {
     monitor_snapshot_t snapshot = {0};
-    uint32_t last_init_ms = 0U, last_adc_ms = 0U, last_status_ms = 0U;
-    uint32_t voltage_ms = 0U, current_ms = 0U;
-    uint8_t was_on = 0U;
+    monitor_schedule_t schedule = {0};
     (void)argument;
 
     /* B1：PAC使用PH4/PH5软件I2C；AD使用SPI4/PE11，不占B2保活SPI2。 */
@@ -387,75 +442,14 @@ void StartMonitorTask(void *argument)
         if (memory_io_take(pdMS_TO_TICKS(MEMORY_IO_LOCK_TIMEOUT_MS))) {
             snapshot.power_state = pwr_ctrl_get_state();
             if (snapshot.power_state == PWR_CTRL_STATE_ON) {
-                uint32_t now_ms = HAL_GetTick();
-                if (!was_on || (uint32_t)(now_ms - last_init_ms) >= MONITOR_INIT_RETRY_MS) {
-                    /* 初始化失败限频重试；就绪器件不会被另一器件的故障重置。 */
-                    (void)memory_monitor_init(&s_monitor);
-                    last_init_ms = HAL_GetTick();
-                }
-                if (!was_on) {
-                    last_adc_ms = HAL_GetTick() - MONITOR_ADC_POLL_MS;
-                    last_status_ms = HAL_GetTick() - MONITOR_STATUS_PERIOD_MS;
-                    was_on = 1U;
-                }
-
-                /* PAC保留完整转换精度、REFRESH_V稳定等待及配置回读检查。 */
-                uint8_t ready_groups = memory_monitor_ready_groups(&s_monitor);
-                if ((ready_groups & MEMORY_MONITOR_VALID_IDD) != 0U) {
-                    uint32_t begin_ms = HAL_GetTick();
-                    (void)memory_monitor_read_current(&s_monitor, &snapshot.memory);
-                    if ((snapshot.memory.valid_mask & MEMORY_MONITOR_VALID_IDD) != 0U)
-                        current_ms = begin_ms;
-                    feed_sample_group(&snapshot.memory, MEMORY_MONITOR_VALID_IDD, begin_ms);
-                } else {
-                    snapshot.memory.valid_mask &= (uint8_t)~MEMORY_MONITOR_VALID_IDD;
-                }
-                now_ms = HAL_GetTick();
-                int voltage_due = (ready_groups & MEMORY_MONITOR_VALID_VOLTAGE) != 0U &&
-                                  (uint32_t)(now_ms - last_adc_ms) >= MONITOR_ADC_POLL_MS;
-                /* 从本次 AD 首次轮询到最后一轨到齐，只累计同一扫描内的 PAC 新读数。 */
-                if (voltage_due || s_monitor.voltage_collecting)
-                    monitor_cal_observe_pac(&snapshot.memory, now_ms);
-                if (voltage_due) {
-                    uint32_t begin_ms = now_ms;
-                    int result = memory_monitor_poll_voltage(&s_monitor, &snapshot.memory,
-                                                             now_ms, &begin_ms);
-                    last_adc_ms = HAL_GetTick();
-                    if (result != 0) {
-                        if (result > 0) {
-                            voltage_ms = begin_ms;
-                            const uint16_t *nominal = ddr_power_nominal_targets();
-                            uint16_t avg_mv[4];
-                            const uint16_t *reference = NULL;
-                            /* 常规 PAC 读数与均值共用本轮 REFRESH_V，整个事务持有采样锁。 */
-                            if (nominal && (snapshot.memory.valid_mask & MEMORY_MONITOR_VALID_IDD) &&
-                                monitor_cal_needs_pac_avg() &&
-                                pac1934_read_latched_vbus_avg(&s_monitor.pac, avg_mv) == IF_OK)
-                                reference = avg_mv;
-                            monitor_cal_apply_ad(&snapshot, begin_ms, last_adc_ms, nominal, reference);
-                        } else {
-                            monitor_cal_reset_candidates();
-                        }
-                        feed_sample_group(&snapshot.memory, MEMORY_MONITOR_VALID_VOLTAGE, begin_ms);
-                    }
-                } else if ((ready_groups & MEMORY_MONITOR_VALID_VOLTAGE) == 0U) {
-                    snapshot.memory.valid_mask &= (uint8_t)~MEMORY_MONITOR_VALID_VOLTAGE;
-                    monitor_cal_reset_candidates();
-                }
-
-                now_ms = HAL_GetTick();
-                if ((uint32_t)(now_ms - last_status_ms) >= MONITOR_STATUS_PERIOD_MS) {
-                    /* TPS读清状态独立低频读取，不在每个电流样本后重复访问三颗器件。 */
-                    (void)memory_monitor_read_status(&s_monitor, &snapshot.memory);
-                    last_status_ms = HAL_GetTick();
-                }
+                sample_powered(&snapshot, &schedule);
                 delay = 1U; /* 每轮让出一个RTOS节拍；真实间隔还包含总线与调度耗时。 */
             } else {
                 memory_monitor_invalidate(&s_monitor);
                 monitor_idd_cancel();
-                if (was_on) monitor_cal_reset_candidates();
+                if (schedule.was_on) monitor_cal_reset_candidates();
                 memset(&snapshot.memory, 0, sizeof(snapshot.memory));
-                was_on = 0U;
+                schedule.was_on = 0U;
             }
             xSemaphoreGive(s_memory_io_mutex);
         } else {
@@ -466,7 +460,7 @@ void StartMonitorTask(void *argument)
 
         /* 所有本轮读取交付后再推进IDD窗口。 */
         monitor_publish_sample(NULL, 0U, HAL_GetTick(), HAL_GetTick());
-        update_snapshot_age(&snapshot, voltage_ms, current_ms, HAL_GetTick());
+        monitor_snapshot_publish_time(&snapshot, schedule.voltage_ms, schedule.current_ms, HAL_GetTick());
         monitor_cal_storage_poll(&snapshot, HAL_GetTick());
         publish_snapshot(&snapshot);
         task_watchdog_progress(TASK_WATCHDOG_MONITOR);

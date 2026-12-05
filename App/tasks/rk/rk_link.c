@@ -1,5 +1,7 @@
 #include "rk_link.h"
 #include "rk_trace.h"
+#include "FreeRTOS.h"
+#include "queue.h"
 #include "task.h"
 #include <string.h>
 #if defined(B1_RK_UART)
@@ -152,6 +154,32 @@ void rk_link_ready_note_rx(const tlv_frame_t *frame)
     if (first) s_ready.ready = 1U;
     taskEXIT_CRITICAL();
     if (first) rk_trace_ready(frame->sequence, queried);
+}
+
+static QueueHandle_t rkRequestQueue;
+static QueueHandle_t rkResponseQueue;
+
+int rk_link_prepare(void)
+{
+    if (!rkRequestQueue) rkRequestQueue = xQueueCreate(8U, sizeof(rk_request_t));
+    if (!rkResponseQueue) rkResponseQueue = xQueueCreate(8U, sizeof(rk_response_t));
+    return rkRequestQueue && rkResponseQueue;
+}
+
+int rk_link_take_request(rk_request_t *request)
+{
+    return rkRequestQueue && rkResponseQueue && xQueueReceive(rkRequestQueue, request, 0U) == pdTRUE;
+}
+
+int rk_link_post_response(const rk_response_t *response)
+{
+    return rkResponseQueue && xQueueSend(rkResponseQueue, response, 0U) == pdTRUE;
+}
+
+int rk_link_queues_idle(void)
+{
+    return rkRequestQueue && rkResponseQueue && !uxQueueMessagesWaiting(rkRequestQueue) &&
+           !uxQueueMessagesWaiting(rkResponseQueue);
 }
 
 int rk_link_request_valid(const rk_request_t *request)

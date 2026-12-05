@@ -1,16 +1,17 @@
 #include "test_execution.h"
 #include "pc_command.h"
 #include "pc_result_delivery.h"
+#include "test_stop.h"
+#include "rk_task_control.h"
 #include "pc_site_control.h"
 
 #include "handoff_mcu.h"
 #include "test_trace.h"
 #include "protocol_trace.h"
-#include "rk_ddr_capacity.h"
+#include "test_round.h"
 #include "pc_tester_info.h"
 #include "pc_power_service.h"
 #include "rk_execution.h"
-#include "rk_task_control.h"
 #include "test_board.h"
 #include "app_clock.h"
 #include "b2_service.h"
@@ -92,6 +93,12 @@ static void transition(test_phase_t next)
     s_test.phase = next;
 }
 
+static uint32_t next_cookie(void)
+{
+    uint32_t next = s_test.cookie + 1U;
+    return next ? next : 1U;
+}
+
 static void begin_execution(test_kind_t kind, test_phase_t phase, uint32_t cookie)
 {
     memset(&s_test, 0, sizeof(s_test));
@@ -113,21 +120,6 @@ uint32_t test_execution_cookie(void)
     return s_test.cookie;
 }
 
-static uint8_t s_round_active; /* 由0106开始，普通FUNC/PARA跨8888连接保留。 */
-static bool s_round_offline;
-static enum {
-    CHIP_INFO_WAIT_BOOT, CHIP_INFO_WAIT_POWER_ON, CHIP_INFO_WAIT_LOG, CHIP_INFO_SENDING, CHIP_INFO_SENT
-} s_chip_info_state;
-static uint32_t s_chip_info_start_ms;
-/* 同一次停机可来自多个入口；串口和网络调试口的终态只交给发起端。 */
-typedef enum { STOP_FOR_SITE = 0, STOP_FOR_TEST = 1, STOP_FOR_ROUND = 2, STOP_FOR_CONSOLE = 4 } stop_owner_t;
-static business_error_t begin_stop(stop_owner_t owner);
-static struct {
-    uint8_t replies, power_done, reported;
-    uint32_t cleanup_since_ms;
-    business_error_t error;
-} s_stop;
-#define PC_STOP_CLEANUP_TIMEOUT_MS 3000U
 static int64_t s_last_frequency = -1; /* 最近受理的完整启动目标；物理就绪仍由电源服务确认。 */
 #define PC_CONFIG_STARTUP_TIMEOUT_MS 60000U
 
@@ -145,68 +137,15 @@ static int slt_keeps_boot_frequency(void)
            s_test.phase != TEST_CONFIGURING;
 }
 
-static test_output_t command_reply(uint16_t command, test_status_t status, business_error_t error,
-                                   const uint32_t *index, const test_sink_t *sink)
-{
-    return sink ? sink->command(sink->context, command, status, error, index) : TEST_OUTPUT_ERROR;
-}
-
-/* 0106 本身不上电。复用已启动的 RK 时，从首项受理起等日志；冷启动另等本次上电。 */
-static void select_chip_info_boot(bool cold_boot, uint32_t accepted_ms)
-{
-    if (s_chip_info_state >= CHIP_INFO_SENDING) return;
-    s_chip_info_start_ms = accepted_ms;
-    if (cold_boot) {
-        s_chip_info_state = CHIP_INFO_WAIT_POWER_ON;
-        rk_ddr_capacity_expect_cold_boot();
-    } else {
-        s_chip_info_state = CHIP_INFO_WAIT_LOG;
-        rk_ddr_capacity_use_running_boot();
-    }
-}
-
-static int poll_chip_info(const test_sink_t *sink)
-{
-    if (!s_round_active || s_chip_info_state >= CHIP_INFO_SENDING) return 0;
-    if (s_chip_info_state == CHIP_INFO_WAIT_POWER_ON) {
-        const pc_power_diagnostic_t *power = pc_power_service_diagnostic();
-        /* 电源每推进一步就会轮询本服务，包括 sink 为空的后台轮询。 */
-        if (power->phase == PC_POWER_WAIT_ON) s_chip_info_start_ms = power->phase_since_ms;
-        else if (s_test.phase == TEST_PREPARING && !power->error) return 0;
-        /* 上电前发生错误或停测时保留受理时间，使缺日志的该轮仍有截止时间。 */
-        s_chip_info_state = CHIP_INFO_WAIT_LOG;
-    }
-    if (!sink) return 0;
-    bool expired =
-        s_chip_info_state == CHIP_INFO_WAIT_LOG && app_now_ms() - s_chip_info_start_ms >= test_chip_info_timeout_ms;
-    rk_ddr_chip_t chips[RK_DDR_MIRROR_COUNT];
-    if (!rk_ddr_capacity_take_chip_info(expired, chips)) return 0;
-
-    int ready = sink->chips(sink->context, chips);
-    if (ready != TEST_OUTPUT_READY) return 0;
-    s_chip_info_state = CHIP_INFO_SENDING;
-    return ready;
-}
-
-void pc_test_chip_info_sent(void)
-{
-    if (s_round_active && s_chip_info_state == CHIP_INFO_SENDING) s_chip_info_state = CHIP_INFO_SENT;
-}
-
 static int command_status_response(uint16_t command, uint32_t index, test_status_t status, business_error_t error,
                                    const test_sink_t *sink)
 {
-    return command_reply(command, status, error, &index, sink);
+    return test_sink_command(command, status, error, &index, sink);
 }
 
 static int slt_status_response(test_status_t status, business_error_t error, const test_sink_t *sink)
 {
-    return command_reply(PC_COMMAND_SLT_START, status, error, NULL, sink);
-}
-
-int pc_test_round_update_modes(uint8_t mask, const uint8_t modes[3])
-{
-    return test_board_update_modes(s_round_active, mask, modes);
+    return test_sink_command(PC_COMMAND_SLT_START, status, error, NULL, sink);
 }
 
 /* 正式B2配置的槽位与IP配对；尚未配置时保留FRU本地测试标签，不改持久化记录。 */
@@ -215,46 +154,7 @@ static void save_site_id(const char *fru_site)
     uint8_t site = b2_service_site_id();
     if (site) (void)snprintf(s_test.site_id, sizeof(s_test.site_id), "%u", (unsigned int)site);
     else memcpy(s_test.site_id, fru_site, sizeof(s_test.site_id));
-}
-
-test_output_t test_round_begin(const test_sink_t *sink)
-{
-    business_error_t error = BUSINESS_OK;
-    if (s_round_active || pc_test_service_busy() || pc_power_service_busy() || handoff_mcu_busy())
-        error = BUSINESS_BUSY;
-    int result = command_reply(PC_COMMAND_ROUND_BEGIN, error ? TEST_FAILED : TEST_COMPLETED, error, NULL, sink);
-    if (error || result != TEST_OUTPUT_READY) return result;
-    if (!test_board_round_lights(0U, 1))
-        return command_reply(PC_COMMAND_ROUND_BEGIN, TEST_FAILED, BUSINESS_EXECUTION_FAILED, NULL, sink);
-    s_round_active = 1U;
-    s_round_offline = false;
-    s_chip_info_state = CHIP_INFO_WAIT_BOOT;
-    rk_ddr_capacity_round_begin();
-    return result;
-}
-
-test_output_t test_round_end(uint32_t failed_mask, const test_sink_t *sink)
-{
-    business_error_t error = BUSINESS_OK;
-    if (failed_mask >> B2_MIRROR_COUNT) error = BUSINESS_INVALID_ARGUMENT;
-    else if (!s_round_active) error = BUSINESS_INVALID_STATE;
-    int result = command_reply(PC_COMMAND_ROUND_END, error ? TEST_FAILED : TEST_COMPLETED, error, NULL, sink);
-    if (error || result != TEST_OUTPUT_READY) return result;
-    if (!test_board_round_lights(failed_mask, 0))
-        return command_reply(PC_COMMAND_ROUND_END, TEST_FAILED, BUSINESS_EXECUTION_FAILED, NULL, sink);
-    /* 已掉电且业务空闲时可直接完成；其余情况把启动、算法或SLT交给同一停机流程。 */
-    int stopping = s_test.phase != TEST_IDLE || pc_power_service_busy() || handoff_mcu_busy() ||
-                   pwr_ctrl_get_state() != PWR_CTRL_STATE_OFF;
-    if (stopping) {
-        error = begin_stop(STOP_FOR_ROUND);
-        if (error) {
-            (void)test_board_round_lights(0U, 1);
-            return command_reply(PC_COMMAND_ROUND_END, TEST_FAILED, error, NULL, sink);
-        }
-    } else pc_result_cancel();
-    s_round_active = 0U;
-    rk_ddr_capacity_round_end(true);
-    return stopping ? TEST_NO_OUTPUT : result;
+    s_test.site_id[sizeof(s_test.site_id) - 1U] = '\0';
 }
 
 static int status_response(uint16_t command, uint32_t index, business_error_t error, const test_sink_t *sink)
@@ -269,13 +169,13 @@ int pc_test_service_busy(void)
 
 int pc_test_maintenance_busy(void)
 {
-    return s_round_active || s_shmoo.phase != SHMOO_IDLE || s_test.phase != TEST_IDLE;
+    return test_round_active() || s_shmoo.phase != SHMOO_IDLE || s_test.phase != TEST_IDLE;
 }
 
 /* 阶段取自当前状态机；仅在等待FUNC结果时读取该令牌的RK进度。 */
 static const char *test_phase(void)
 {
-    if (s_test.phase == TEST_STOPPING) return s_stop.error ? "stopFailed" : "stopping";
+    if (s_test.phase == TEST_STOPPING) return test_stop_failed() ? "stopFailed" : "stopping";
     if (s_test.phase == TEST_IDLE) return "idle";
     switch (s_shmoo.phase) {
     case SHMOO_NEXT: return "nextPoint";
@@ -299,7 +199,7 @@ static const char *test_phase(void)
 
 void pc_test_format_status(char *out, size_t capacity)
 {
-    const char *round = s_round_active ? "active" : "idle";
+    const char *round = test_round_active() ? "active" : "idle";
     const char *phase = test_phase();
     if (s_test.phase == TEST_IDLE || s_test.phase == TEST_STOPPING) {
         (void)snprintf(out, capacity, "[test] round=%s phase=%s\r\n", round, phase);
@@ -363,14 +263,13 @@ business_error_t pc_test_service_start_console_func(const char *name)
     if (!pc_site_enabled()) return BUSINESS_SITE_DISABLED;
     const rk_command_descriptor_t *algorithm = rk_command_find_by_name(name);
     if (!algorithm || algorithm->category != RK_COMMAND_CATEGORY_FUNCTIONAL) return BUSINESS_NOT_SUPPORTED;
-    if (s_round_active || s_test.phase != TEST_IDLE || pc_power_service_busy() || handoff_mcu_busy() ||
+    if (test_round_active() || s_test.phase != TEST_IDLE || pc_power_service_busy() || handoff_mcu_busy() ||
         rk_task_set_pending() || rk_timing_readback_busy())
         return BUSINESS_BUSY;
     if (pwr_ctrl_get_state() != PWR_CTRL_STATE_ON) return BUSINESS_POWER_OFF;
     if (!rk_timing_startup_ready()) return BUSINESS_NOT_READY;
 
-    uint32_t cookie = s_test.cookie + 1U;
-    if (!cookie) ++cookie;
+    uint32_t cookie = next_cookie();
     rk_request_t request = {.command_id = algorithm->command_id, .cookie = cookie};
     business_error_t error = queue_test(&request, 0);
     if (error) return error;
@@ -412,7 +311,7 @@ test_output_t test_start(uint16_t request_command, const test_start_request_t *s
     if (handoff_mcu_busy()) return status_response(request_command, start->index, BUSINESS_BUSY, sink);
     if (s_test.phase != TEST_IDLE || pc_power_service_busy())
         return status_response(request_command, start->index, BUSINESS_BUSY, sink);
-    if (!s_round_active) return status_response(request_command, start->index, BUSINESS_INVALID_STATE, sink);
+    if (!test_round_active()) return status_response(request_command, start->index, BUSINESS_INVALID_STATE, sink);
 
     /* 用户确认RK测试程序已就绪，但仍要求MCU真实电源状态为ON。
      * 不改Boot/电压，也不把心跳或ON状态当作自动DDR-ready确认。
@@ -437,8 +336,7 @@ test_output_t test_start(uint16_t request_command, const test_start_request_t *s
     if (result != TEST_OUTPUT_READY) return result;
     /* 先复制再产生任何硬件/队列副作用；输入JSON返回后会释放，不能保存借用指针。 */
     uint32_t accepted_ms = app_now_ms();
-    uint32_t cookie = s_test.cookie + 1U;
-    if (!cookie) ++cookie;
+    uint32_t cookie = next_cookie();
     rk_request_t request = {algorithm->command_id, cookie, start->timeout_ms, 0U};
     business_error_t error = BUSINESS_OK;
     uint8_t preparing = 0U, cursor = 0U, inflight = 0U, booting = 0U;
@@ -454,7 +352,7 @@ test_output_t test_start(uint16_t request_command, const test_start_request_t *s
         if (rk_timing.present) {
             error = queue_timing(&rk_timing, &cursor, cookie);
             inflight = error == BUSINESS_OK;
-        } else if (s_chip_info_state == CHIP_INFO_SENT && !rk_timing_readback_busy()) {
+        } else if (test_round_chips_sent() && !rk_timing_readback_busy()) {
             error = queue_test(&request, 1);
             algorithm_queued = error == BUSINESS_OK;
         }
@@ -462,7 +360,7 @@ test_output_t test_start(uint16_t request_command, const test_start_request_t *s
     if (error) {
         return status_response(request_command, start->index, error, sink);
     }
-    select_chip_info_boot(booting, accepted_ms);
+    test_round_select_boot(booting, accepted_ms);
     begin_execution(start->kind,
                     preparing          ? TEST_PREPARING
                     : algorithm_queued ? TEST_RUNNING
@@ -472,7 +370,6 @@ test_output_t test_start(uint16_t request_command, const test_start_request_t *s
     s_test.name = algorithm->name;
     s_test.accepted_ms = accepted_ms;
     save_site_id(fru.site_label);
-    s_test.site_id[sizeof(s_test.site_id) - 1U] = '\0';
     s_test.owner_connected = 1U;
     s_test.pending = request;
     s_test.timing = rk_timing;
@@ -498,16 +395,12 @@ static business_error_t start_shmoo_point(void)
     target.timing_writes_pending = timing.present != 0U;
     business_error_t error = pc_power_service_start(PC_POWER_PREPARE_TEST, &target, 1U);
     if (error) return error;
-    uint32_t cookie = s_test.cookie + 1U;
-    begin_execution(TEST_SHMOO, TEST_PREPARING, cookie ? cookie : 1U);
+    begin_execution(TEST_SHMOO, TEST_PREPARING, next_cookie());
     s_test.name = s_shmoo.plan.algorithm->name;
     s_test.pending.command_id = s_shmoo.plan.algorithm->command_id;
     s_test.pending.cookie = s_test.cookie;
     s_test.owner_connected = 1U;
     s_test.timing = timing;
-    s_test.timing_cursor = s_test.timing_inflight = s_test.ready_required = 0U;
-    s_test.report_prepared = 0U;
-    s_test.check_frequency_tx = 0U;
     s_test.accepted_ms = app_now_ms();
     s_last_frequency = timing.frequency;
     s_shmoo.phase = SHMOO_EXECUTING;
@@ -518,10 +411,10 @@ test_output_t test_shmoo_start(const pc_shmoo_plan_t *plan, business_error_t par
 {
     if ((!plan && !parse_error) || !sink) return TEST_OUTPUT_ERROR;
     business_error_t error = BUSINESS_OK;
-    if (s_round_active || pc_test_service_busy() || pc_power_service_busy() || handoff_mcu_busy())
+    if (test_round_active() || pc_test_service_busy() || pc_power_service_busy() || handoff_mcu_busy())
         error = BUSINESS_BUSY;
     else error = parse_error;
-    int ready = command_reply(PC_COMMAND_SHMOO_START, error ? TEST_FAILED : TEST_ACCEPTED, error, NULL, sink);
+    int ready = test_sink_command(PC_COMMAND_SHMOO_START, error ? TEST_FAILED : TEST_ACCEPTED, error, NULL, sink);
     if (error || ready != TEST_OUTPUT_READY) return ready;
 
     /* 扫描点之间也保持冻结，避免用极限电压进行板级标定。 */
@@ -529,7 +422,7 @@ test_output_t test_shmoo_start(const pc_shmoo_plan_t *plan, business_error_t par
     memset(&s_shmoo, 0, sizeof(s_shmoo));
     s_shmoo.plan = *plan;
     error = start_shmoo_point();
-    if (error) return command_reply(PC_COMMAND_SHMOO_START, TEST_FAILED, error, NULL, sink);
+    if (error) return test_sink_command(PC_COMMAND_SHMOO_START, TEST_FAILED, error, NULL, sink);
     return ready;
 }
 
@@ -577,7 +470,7 @@ static int poll_shmoo(const test_sink_t *sink)
         s_shmoo.phase = SHMOO_ABORTED;
     }
     if (s_shmoo.phase == SHMOO_ABORTED) {
-        int ready = command_reply(PC_COMMAND_SHMOO_START, TEST_FAILED, s_shmoo.error, NULL, sink);
+        int ready = test_sink_command(PC_COMMAND_SHMOO_START, TEST_FAILED, s_shmoo.error, NULL, sink);
         if (ready != TEST_OUTPUT_READY) return 0;
         s_shmoo.phase = SHMOO_IDLE;
         transition(TEST_IDLE);
@@ -597,7 +490,7 @@ test_output_t test_slt_start(const test_start_request_t *start, const test_sink_
     if (handoff_mcu_busy()) return slt_status_response(TEST_FAILED, BUSINESS_BUSY, sink);
     if (s_test.phase != TEST_IDLE || pc_power_service_busy())
         return slt_status_response(TEST_FAILED, BUSINESS_BUSY, sink);
-    if (!s_round_active) return slt_status_response(TEST_FAILED, BUSINESS_INVALID_STATE, sink);
+    if (!test_round_active()) return slt_status_response(TEST_FAILED, BUSINESS_INVALID_STATE, sink);
     /* 正式PC流程必须保持原连接；独占IP模式仅供串口调试。 */
     if (!test_slt_supported) return slt_status_response(TEST_FAILED, BUSINESS_NOT_SUPPORTED, sink);
     pc_timing_parameters_t rk_timing = test_board_timing(&start->timing);
@@ -605,8 +498,7 @@ test_output_t test_slt_start(const test_start_request_t *start, const test_sink_
     if (pc_tester_info_load(&fru) != 0) return slt_status_response(TEST_FAILED, BUSINESS_FLASH_ERROR, sink);
     int result = slt_status_response(TEST_ACCEPTED, BUSINESS_OK, sink);
     if (result != TEST_OUTPUT_READY) return result;
-    uint32_t cookie = s_test.cookie + 1U;
-    if (!cookie) ++cookie;
+    uint32_t cookie = next_cookie();
     pc_power_target_t target = start->power;
     target.timing_writes_pending = rk_timing.present != 0U;
     if (!handoff_slt_begin(cookie)) {
@@ -621,11 +513,9 @@ test_output_t test_slt_start(const test_start_request_t *start, const test_sink_
     begin_execution(TEST_SLT, TEST_PREPARING, cookie);
     s_test.name = "memtest86";
     save_site_id(fru.site_label);
-    s_test.site_id[sizeof(s_test.site_id) - 1U] = '\0';
     s_test.owner_connected = 1U;
-    select_chip_info_boot(true, app_now_ms());
+    test_round_select_boot(true, app_now_ms());
     s_test.timing = rk_timing;
-    s_test.timing_cursor = s_test.timing_inflight = 0U;
     s_test.report_prepared = 1U;
     s_test.check_frequency_tx = rk_timing.frequency >= 0;
     s_test.ready_required = rk_timing.present != 0U;
@@ -800,7 +690,7 @@ static int poll_preparation(const test_sink_t *sink)
     /* 回读结束后再开启FUNC采样窗口或允许SLT进入后级。 */
     if (rk_timing_readback_busy()) return 0;
     /* 首项须等完整010D入TCP队列；离线期间可以先准备电源、频率和普通时序。 */
-    if (s_shmoo.phase != SHMOO_EXECUTING && s_chip_info_state != CHIP_INFO_SENT) return 0;
+    if (s_shmoo.phase != SHMOO_EXECUTING && !test_round_chips_sent()) return 0;
     s_test.check_frequency_tx = 0U;
     int report = s_test.type == TEST_SLT || s_test.report_prepared;
     int result = 0;
@@ -839,22 +729,15 @@ static void release_delivery(void)
     s_test.delivery_pending = DELIVERY_NONE;
 }
 
-static business_error_t begin_stop(stop_owner_t owner)
+void test_execution_cancel(bool closing_round)
 {
-    if (s_test.phase == TEST_STOPPING && (!s_stop.error || !s_stop.reported)) {
-        if (owner == STOP_FOR_TEST) return BUSINESS_BUSY;
-        s_stop.replies |= owner;
-        return BUSINESS_OK;
-    }
-    business_error_t error = pc_power_service_stop();
-    if (error && owner != STOP_FOR_SITE) return error;
     monitor_voltage_cal_freeze(1);
     pc_result_cancel();
     s_test.offline_prepare_pending = false;
     discard_shmoo();
     if (s_test.phase == TEST_RUNNING && s_test.type == TEST_CONSOLE) finish_console_func("stopped");
     else if (s_test.phase != TEST_IDLE && !s_test.discarded)
-        pc_trace_discard(s_test.cookie, owner == STOP_FOR_ROUND ? "0107" : "stop");
+        pc_trace_discard(s_test.cookie, closing_round ? "0107" : "stop");
     s_test.discarded = 1U;
     s_test.owner_connected = 0U;
     s_test.timing_inflight = 0U;
@@ -863,65 +746,12 @@ static business_error_t begin_stop(stop_owner_t owner)
     transition(TEST_STOPPING); /* 直到RK任务确认清理完毕，下一算法仍须返回busy。 */
     rk_link_frequency_end(s_test.cookie);
     monitor_idd_cancel();
-    handoff_mcu_stop();
-    rk_task_stop_begin();
-    s_stop.replies = owner;
-    s_stop.power_done = s_stop.reported = 0U;
-    s_stop.error = error;
-    return BUSINESS_OK;
 }
 
-business_error_t pc_test_service_stop(void)
+void test_execution_stopped(void)
 {
-    return begin_stop(STOP_FOR_TEST);
-}
-
-business_error_t pc_test_service_stop_console(void)
-{
-    return begin_stop(STOP_FOR_CONSOLE);
-}
-
-void pc_test_service_stop_site(void)
-{
-    s_round_active = 0U;
-    rk_ddr_capacity_round_end(false);
-    (void)begin_stop(STOP_FOR_SITE);
-}
-
-static int poll_stop(const test_sink_t *sink)
-{
-    if (!s_stop.power_done && !s_stop.error &&
-        pc_power_service_take(PC_POWER_OFF, &s_stop.error)) {
-        s_stop.power_done = s_stop.error == BUSINESS_OK;
-        s_stop.cleanup_since_ms = app_now_ms();
-    }
-    int ready = s_stop.power_done && pwr_ctrl_get_state() == PWR_CTRL_STATE_OFF &&
-                !handoff_mcu_busy() && rk_task_stop_ready();
-    if (!ready && s_stop.power_done && !s_stop.error &&
-        (uint32_t)(app_now_ms() - s_stop.cleanup_since_ms) >= PC_STOP_CLEANUP_TIMEOUT_MS)
-        s_stop.error = BUSINESS_TIMEOUT;
-    if (!s_stop.error && !ready) return 0;
-    if (s_stop.reported) return 0;
-    int result = TEST_NO_OUTPUT;
-    const uint8_t pc_replies = STOP_FOR_TEST | STOP_FOR_ROUND;
-    if (s_stop.replies & pc_replies) {
-        if (!sink) return 0;
-        stop_owner_t owner = (s_stop.replies & STOP_FOR_TEST) ? STOP_FOR_TEST : STOP_FOR_ROUND;
-        uint16_t command = owner == STOP_FOR_TEST ? PC_COMMAND_STOP_TEST : PC_COMMAND_ROUND_END;
-        result = command_reply(command, s_stop.error ? TEST_FAILED : TEST_COMPLETED, s_stop.error, NULL, sink);
-        if (result != TEST_OUTPUT_READY) return 0;
-        s_stop.replies &= (uint8_t)~owner;
-        if (s_stop.replies & pc_replies) return result;
-    }
-    s_stop.reported = 1U;
-    if (!s_stop.error) {
-        rk_task_stop_end();
-        transition(TEST_IDLE);
-        s_last_frequency = -1;
-    }
-    pc_site_stop_finished(s_stop.error);
-    if (s_stop.replies & STOP_FOR_CONSOLE) log_console_complete_force_off(business_error_name(s_stop.error));
-    return result;
+    transition(TEST_IDLE);
+    s_last_frequency = -1;
 }
 
 /* 通信或执行错误不能记成DDR失败，PC协议与调试命令使用相同的错误名。 */
@@ -941,6 +771,104 @@ static business_error_t rk_result_error(rk_response_status_t status)
     }
 }
 
+/* Consume queue events directly into the retained slot. Once a report is pending,
+ * polling a slow sink never pops a later event or copies a second measurement. */
+static bool capture_delivery(void)
+{
+    rk_response_t *event = &s_test.delivery;
+    while (s_test.delivery_pending == DELIVERY_NONE) {
+        if (!rk_link_receive(event)) return false;
+        if (s_test.phase == TEST_IDLE || event->cookie != s_test.cookie) continue;
+        if (s_test.phase == TEST_WAIT_RECOVERY && event->status != RK_RESPONSE_RECOVERED) continue;
+        if (event->status == RK_RESPONSE_RECOVERED) {
+            transition(TEST_IDLE);
+            s_test.owner_connected = 0U;
+            continue; /* 迟到结果只解除未知状态，不补报第二个“测试成功”。 */
+        }
+        if (s_test.type == TEST_CONSOLE) {
+            char summary[96];
+            if (event->status == RK_RESPONSE_COMPLETE) {
+                pc_trace_format_result(&event->result, summary, sizeof(summary));
+                finish_console_func(summary);
+            } else {
+                finish_console_func(business_error_name(rk_result_error(event->status)));
+            }
+            s_test.delivery_pending = DELIVERY_RK;
+            release_delivery();
+            continue;
+        }
+        /* 统计在首次领取时冻结；不是RK或JEDEC定义的同步IDD测量窗口。 */
+        if (s_test.type != TEST_PARA && s_test.type != TEST_SHMOO) {
+            if (!s_test.discarded && event->status == RK_RESPONSE_COMPLETE) monitor_idd_finish();
+            else monitor_idd_cancel();
+        }
+        if (event->status == RK_RESPONSE_COMPLETE) {
+            if (s_test.type == TEST_PARA) event->result.elapsed_ms = (uint32_t)(app_now_ms() - s_test.accepted_ms);
+            pc_trace_result(s_test.name, s_test.index, &event->result);
+        }
+        transition(TEST_REPORTING);
+        s_test.delivery_pending = DELIVERY_RK;
+    }
+    return true;
+}
+
+static test_output_t emit_algorithm_result(const test_sink_t *sink)
+{
+    const rk_response_t *event = &s_test.delivery;
+    const pc_rk_test_kind_t *channel = current_channel();
+    test_algorithm_result_t report = {.category = channel->algorithm_type,
+                                      .name = s_test.name,
+                                      .index = s_test.index,
+                                      .site_id = s_test.site_id,
+                                      .elapsed_ms = event->result.elapsed_ms,
+                                      .training_failed = s_test.delivery_pending == DELIVERY_TRAINING_FAILED};
+    pc_functional_die_result_t dies[PC_FUNCTIONAL_DIE_COUNT] = {{0U, "", 0U}, {0U, "", 0U}};
+    _Static_assert(PC_FUNCTIONAL_DIE_COUNT == RK_RESULT_DIE_COUNT, "RK and PC die counts must agree");
+    if (!report.training_failed) {
+        if (event->status != RK_RESPONSE_COMPLETE)
+            return status_response(channel->start_command, s_test.index, rk_result_error(event->status), sink);
+        for (uint8_t i = 0; i < event->result.failure_count; ++i) {
+            const rk_failure_detail_t *failure = &event->result.failures[i];
+            dies[failure->die].failed = 1;
+            dies[failure->die].error_address = failure->error_address;
+        }
+        report.dies = dies;
+        report.measurement = &event->measurement;
+    }
+    return sink->algorithm(sink->context, channel->result_command, &report);
+}
+
+static int poll_delivery(const test_sink_t *sink)
+{
+    while (capture_delivery()) {
+        const rk_response_t *event = &s_test.delivery;
+        if (s_shmoo.phase == SHMOO_EXECUTING && event->status == RK_RESPONSE_COMPLETE) {
+            uint8_t failed = 0U;
+            for (unsigned i = 0U; i < event->result.failure_count; ++i)
+                failed |= (uint8_t)(1U << event->result.failures[i].die);
+            s_test.delivery_pending = DELIVERY_NONE;
+            set_shmoo_result(failed);
+            return poll_shmoo(sink);
+        }
+        if (!s_test.owner_connected || s_test.discarded) {
+            if (s_shmoo.phase == SHMOO_EXECUTING) discard_shmoo();
+            release_delivery();
+            continue;
+        }
+        if (s_test.delivery_pending == DELIVERY_RK && event->status == RK_RESPONSE_COMPLETE &&
+            s_test.type == TEST_FUNC && !s_test.measurement_frozen) {
+            if (!monitor_func_result_get(&s_test.delivery.measurement)) return 0;
+            s_test.measurement_frozen = true;
+        }
+        if (!sink) return 0; /* 已冻结测量值与耗时，重连后用新连接的序号组包。 */
+        if (emit_algorithm_result(sink) != TEST_OUTPUT_READY) return 0;
+        if (s_shmoo.phase == SHMOO_EXECUTING) s_shmoo.phase = SHMOO_IDLE;
+        release_delivery();
+        return TEST_OUTPUT_READY;
+    }
+    return TEST_NO_OUTPUT;
+}
+
 int test_poll(const test_sink_t *sink)
 {
     /* 空闲和普通冷启动准备可积累样本。停机、断线待回收和 Shmoo 各点沿用原档。 */
@@ -948,16 +876,16 @@ int test_poll(const test_sink_t *sink)
         (s_test.phase == TEST_IDLE || (s_test.phase == TEST_PREPARING && s_test.type != TEST_SLT && !s_test.discarded)))
         monitor_voltage_cal_freeze(0);
     /* 即使有连接且response=NULL也须推进停止；最终应答仍只由next_response领取。 */
-    if (s_test.phase == TEST_STOPPING) return poll_stop(sink);
+    if (s_test.phase == TEST_STOPPING) return test_stop_poll(sink);
     /* OFF停留和Boot设置已完成，下一阶段才真正上电；此时绑定0x35，排除旧启动的迟到查询。 */
     if (s_shmoo.phase == SHMOO_EXECUTING && s_test.phase == TEST_PREPARING && !s_test.check_frequency_tx &&
         s_test.timing.frequency >= 0 && pc_power_service_diagnostic()->phase == PC_POWER_BOOT_SETTLE) {
         rk_link_frequency_begin(s_test.cookie, s_test.timing.frequency);
         s_test.check_frequency_tx = 1U;
     }
-    if (sink) s_round_offline = false;
-    if (poll_chip_info(sink)) return TEST_OUTPUT_READY;
-    if (s_test.owner_connected && !sink && (!s_round_offline || !s_round_active || s_test.type == TEST_SLT)) return 0;
+    if (sink) test_round_resume();
+    if (test_round_poll_chips(sink)) return TEST_OUTPUT_READY;
+    if (s_test.owner_connected && !sink && (!test_round_offline() || s_test.type == TEST_SLT)) return 0;
     if (s_test.offline_prepare_pending && sink) {
         business_error_t error = s_test.offline_prepare_error;
         int ready = command_status_response(current_channel()->start_command, s_test.index,
@@ -977,120 +905,26 @@ int test_poll(const test_sink_t *sink)
         if (s_test.delivery_pending != DELIVERY_TRAINING_FAILED) return ready;
     }
     if (s_test.phase != TEST_IDLE && s_test.type == TEST_SLT) return poll_slt_completion(sink);
-    rk_response_t result;
-    for (;;) {
-        if (s_test.delivery_pending == DELIVERY_NONE) {
-            if (!rk_link_receive(&result)) return 0;
-            if (s_test.phase == TEST_IDLE || result.cookie != s_test.cookie) continue;
-            if (s_test.phase == TEST_WAIT_RECOVERY && result.status != RK_RESPONSE_RECOVERED) continue;
-            if (result.status == RK_RESPONSE_RECOVERED) {
-                transition(TEST_IDLE);
-                s_test.owner_connected = 0U;
-                continue; /* 迟到结果只解除未知状态，不补报第二个“测试成功”。 */
-            }
-            if (s_test.type == TEST_CONSOLE) {
-                char summary[96];
-                if (result.status == RK_RESPONSE_COMPLETE) {
-                    pc_trace_format_result(&result.result, summary, sizeof(summary));
-                    finish_console_func(summary);
-                } else {
-                    finish_console_func(business_error_name(rk_result_error(result.status)));
-                }
-                s_test.delivery = result;
-                s_test.delivery_pending = DELIVERY_RK;
-                release_delivery();
-                continue;
-            }
-            /* 统计在首次领取时冻结；不是RK或JEDEC定义的同步IDD测量窗口。 */
-            if (s_test.type != TEST_PARA && s_test.type != TEST_SHMOO) {
-                if (!s_test.discarded && result.status == RK_RESPONSE_COMPLETE) monitor_idd_finish();
-                else monitor_idd_cancel();
-            }
-            if (result.status == RK_RESPONSE_COMPLETE) {
-                if (s_test.type == TEST_PARA) result.result.elapsed_ms = (uint32_t)(app_now_ms() - s_test.accepted_ms);
-                pc_trace_result(s_test.name, s_test.index, &result.result);
-            }
-            s_test.delivery = result;
-            transition(TEST_REPORTING);
-            s_test.delivery_pending = DELIVERY_RK;
-        }
-        result = s_test.delivery;
-        if (s_shmoo.phase == SHMOO_EXECUTING && result.status == RK_RESPONSE_COMPLETE) {
-            uint8_t failed = 0U;
-            for (unsigned i = 0U; i < result.result.failure_count; ++i)
-                failed |= (uint8_t)(1U << result.result.failures[i].die);
-            s_test.delivery_pending = DELIVERY_NONE;
-            set_shmoo_result(failed);
-            return poll_shmoo(sink);
-        }
-        if (!s_test.owner_connected || s_test.discarded) {
-            if (s_shmoo.phase == SHMOO_EXECUTING) discard_shmoo();
-            release_delivery();
-            continue;
-        }
-        if (s_test.delivery_pending == DELIVERY_RK && result.status == RK_RESPONSE_COMPLETE &&
-            s_test.type == TEST_FUNC && !s_test.measurement_frozen) {
-            if (!monitor_func_result_get(&s_test.delivery.measurement)) return 0;
-            s_test.measurement_frozen = true;
-        }
-        if (!sink) return 0; /* 已冻结测量值与耗时，重连后用新连接的序号组包。 */
-        int ready;
-        if (s_test.delivery_pending == DELIVERY_TRAINING_FAILED) {
-            test_algorithm_result_t report = {.category = current_channel()->algorithm_type,
-                                              .name = s_test.name,
-                                              .index = s_test.index,
-                                              .site_id = s_test.site_id,
-                                              .elapsed_ms = result.result.elapsed_ms,
-                                              .training_failed = true};
-            ready = sink->algorithm(sink->context, current_channel()->result_command, &report);
-        } else if (result.status == RK_RESPONSE_COMPLETE) {
-            pc_functional_die_result_t dies[PC_FUNCTIONAL_DIE_COUNT] = {{0U, "", 0U}, {0U, "", 0U}};
-            _Static_assert(PC_FUNCTIONAL_DIE_COUNT == RK_RESULT_DIE_COUNT, "RK and PC die counts must agree");
-            for (uint8_t i = 0; i < result.result.failure_count; ++i) {
-                const rk_failure_detail_t *failure = &result.result.failures[i];
-                dies[failure->die].failed = 1;
-                dies[failure->die].error_address = failure->error_address;
-            }
-            test_algorithm_result_t report = {.category = current_channel()->algorithm_type,
-                                              .name = s_test.name,
-                                              .index = s_test.index,
-                                              .site_id = s_test.site_id,
-                                              .elapsed_ms = result.result.elapsed_ms,
-                                              .dies = dies,
-                                              .measurement = &s_test.delivery.measurement};
-            ready = sink->algorithm(sink->context, current_channel()->result_command, &report);
-        } else {
-            ready =
-                status_response(current_channel()->start_command, s_test.index, rk_result_error(result.status), sink);
-            if (ready == TEST_OUTPUT_READY && s_shmoo.phase == SHMOO_EXECUTING) s_shmoo.phase = SHMOO_IDLE;
-        }
-        if (ready != TEST_OUTPUT_READY) return 0;
-        /* 业务结果交给分发层，后者保存0105/0109直到TCP确认。 */
-        release_delivery();
-        return ready;
-    }
+    return poll_delivery(sink);
 }
 
 void pc_test_service_disconnected(void)
 {
-    s_stop.replies &= STOP_FOR_CONSOLE; /* 8888断线只取消PC应答；调试口仍等下电终态。 */
+    test_stop_disconnected(); /* 8888断线只取消PC应答；调试口仍等下电终态。 */
     if (s_test.phase == TEST_RUNNING && s_test.type == TEST_CONSOLE) return;
-    if (s_round_active && s_test.phase != TEST_STOPPING && !(s_test.phase != TEST_IDLE && s_test.type == TEST_SLT)) {
-        s_round_offline = true;
-        /* 已组包但尚未完整入队的010D须用新连接重新组包；容量快照已冻结。 */
-        if (s_chip_info_state == CHIP_INFO_SENDING) s_chip_info_state = CHIP_INFO_WAIT_LOG;
+    if (test_round_active() && s_test.phase != TEST_STOPPING &&
+        !(s_test.phase != TEST_IDLE && s_test.type == TEST_SLT)) {
+        test_round_suspend();
         return;
     }
-    s_round_offline = false;
     if (s_test.phase != TEST_IDLE && !s_test.discarded && s_test.type != TEST_SLT)
         pc_trace_discard(s_test.cookie, "disconnect");
     if (!slt_keeps_boot_frequency()) rk_link_frequency_end(s_test.cookie);
-    if (s_round_active) {
+    if (test_round_active()) {
         /* 未提交0107的轮次随连接结束，清除高温闪烁；已提交的结果继续显示。 */
         test_board_clear_lights();
-        s_round_active = 0U;
     }
-    rk_ddr_capacity_round_end(false);
+    test_round_close(false);
     /* 末点算法已投递或正在下电时继续收尾；原连接离开后只回收事件。 */
     if (s_shmoo.phase != SHMOO_WAIT_OFF && !(s_shmoo.phase == SHMOO_EXECUTING && s_test.phase != TEST_PREPARING &&
                                              s_test.phase != TEST_CONFIGURING && pc_shmoo_is_last(&s_shmoo.plan)))

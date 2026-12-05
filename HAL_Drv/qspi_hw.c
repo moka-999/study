@@ -21,6 +21,10 @@
 #include "cmsis_os2.h"
 #include <string.h>
 
+_Static_assert(W25Q_PAGE_SIZE == FLASH_LAYOUT_PAGE_SIZE && W25Q_SECTOR_SIZE == FLASH_LAYOUT_SECTOR_SIZE &&
+                   W25Q_CAPACITY == FLASH_LAYOUT_TOTAL_SIZE,
+               "W25 geometry must match the production layout");
+
 extern QSPI_HandleTypeDef hqspi;
 
 /* ── 超时 ── */
@@ -194,22 +198,23 @@ static int verify_erased(uint32_t address, uint32_t size, uint32_t timeout_ms)
  * 扇区擦除 (4KB), 单线指令+地址, 无数据
  * ═══════════════════════════════════════════════════════════════════ */
 
-static int erase_sector(uint32_t addr)
+static int erase_region(uint32_t addr, uint32_t size, uint32_t opcode, uint32_t timeout_ms)
 {
-    if (addr >= W25Q_CAPACITY || (addr % W25Q_SECTOR_SIZE) != 0U) return IF_ERR;
-    if (_write_enable() != HAL_OK) return -1;
-
+    if (addr >= W25Q_CAPACITY || addr % size != 0U || _write_enable() != HAL_OK) return IF_ERR;
     QSPI_CommandTypeDef c = {0};
     c.InstructionMode = QSPI_INSTRUCTION_1_LINE;
-    c.Instruction     = W25Q_CMD_SECTOR_ERASE;
+    c.Instruction = opcode;
     c.AddressMode     = QSPI_ADDRESS_1_LINE;
     c.AddressSize     = QSPI_ADDRESS_32_BITS;
     c.Address         = addr;
     c.DataMode        = QSPI_DATA_NONE;
-    c.DummyCycles     = 0;
+    if (HAL_QSPI_Command(&hqspi, &c, QSPI_TO) != HAL_OK) return IF_ERR;
+    return verify_erased(addr, size, timeout_ms);
+}
 
-    if (HAL_QSPI_Command(&hqspi, &c, QSPI_TO) != HAL_OK) return -1;
-    return verify_erased(addr, W25Q_SECTOR_SIZE, ERASE_TO_MS);
+static int erase_sector(uint32_t addr)
+{
+    return erase_region(addr, W25Q_SECTOR_SIZE, W25Q_CMD_SECTOR_ERASE, ERASE_TO_MS);
 }
 
 int qspi_erase_sector(uint32_t addr)
@@ -217,46 +222,14 @@ int qspi_erase_sector(uint32_t addr)
     return APP_FLASH_WRITABLE ? erase_sector(addr) : IF_ERR;
 }
 
-/* ═══════════════════════════════════════════════════════════════════
- * 块擦除 (32KB/64KB), 单线指令+地址, 无数据
- * ═══════════════════════════════════════════════════════════════════ */
-
 int qspi_erase_block32(uint32_t addr)
 {
-    if (!APP_FLASH_WRITABLE) return IF_ERR;
-    if (addr >= W25Q_CAPACITY || (addr % W25Q_BLOCK32_SIZE) != 0U) return IF_ERR;
-    if (_write_enable() != HAL_OK) return -1;
-
-    QSPI_CommandTypeDef c = {0};
-    c.InstructionMode = QSPI_INSTRUCTION_1_LINE;
-    c.Instruction     = W25Q_CMD_BLOCK_ERASE32;
-    c.AddressMode     = QSPI_ADDRESS_1_LINE;
-    c.AddressSize     = QSPI_ADDRESS_32_BITS;
-    c.Address         = addr;
-    c.DataMode        = QSPI_DATA_NONE;
-    c.DummyCycles     = 0;
-
-    if (HAL_QSPI_Command(&hqspi, &c, QSPI_TO) != HAL_OK) return -1;
-    return verify_erased(addr, W25Q_BLOCK32_SIZE, 3000U);
+    return APP_FLASH_WRITABLE ? erase_region(addr, W25Q_BLOCK32_SIZE, W25Q_CMD_BLOCK_ERASE32, 3000U) : IF_ERR;
 }
 
 int qspi_erase_block64(uint32_t addr)
 {
-    if (!APP_FLASH_WRITABLE) return IF_ERR;
-    if (addr >= W25Q_CAPACITY || (addr % W25Q_BLOCK64_SIZE) != 0U) return IF_ERR;
-    if (_write_enable() != HAL_OK) return -1;
-
-    QSPI_CommandTypeDef c = {0};
-    c.InstructionMode = QSPI_INSTRUCTION_1_LINE;
-    c.Instruction     = W25Q_CMD_BLOCK_ERASE64;
-    c.AddressMode     = QSPI_ADDRESS_1_LINE;
-    c.AddressSize     = QSPI_ADDRESS_32_BITS;
-    c.Address         = addr;
-    c.DataMode        = QSPI_DATA_NONE;
-    c.DummyCycles     = 0;
-
-    if (HAL_QSPI_Command(&hqspi, &c, QSPI_TO) != HAL_OK) return -1;
-    return verify_erased(addr, W25Q_BLOCK64_SIZE, 3000U);
+    return APP_FLASH_WRITABLE ? erase_region(addr, W25Q_BLOCK64_SIZE, W25Q_CMD_BLOCK_ERASE64, 3000U) : IF_ERR;
 }
 
 int qspi_erase_chip(void)
@@ -317,25 +290,17 @@ int qspi_write_page(uint32_t addr, const uint8_t *data, uint16_t len)
 }
 
 /* App 网络维护只能写 MCU 固件扩展区。元数据、RK 槽以及 FRU 不在可写范围。 */
-static int in_ota_range(uint32_t address, uint32_t length)
-{
-    const uint32_t start = FLASH_LAYOUT_RESERVED_FIRMWARE_BASE;
-    const uint32_t end = start + FLASH_LAYOUT_RESERVED_FIRMWARE_SIZE;
-    return BOARD_W25_PRESENT && address >= start && address < end && length && length <= end - address;
-}
-
 int qspi_ota_erase(uint32_t address)
 {
-    if (!in_ota_range(address, W25Q_SECTOR_SIZE) || address % W25Q_SECTOR_SIZE) return IF_ERR;
+    if (!BOARD_W25_PRESENT || !flash_layout_ota_contains(address, W25Q_SECTOR_SIZE)) return IF_ERR;
     return erase_sector(address);
 }
 
 int qspi_ota_write(uint32_t address, const uint8_t *data, uint32_t length)
 {
-    if (!data || !in_ota_range(address, length)) return IF_ERR;
+    if (!BOARD_W25_PRESENT || !data || !flash_layout_ota_contains(address, length)) return IF_ERR;
     while (length) {
-        uint32_t n = W25Q_PAGE_SIZE - address % W25Q_PAGE_SIZE;
-        if (n > length) n = length;
+        uint32_t n = flash_layout_page_chunk(address, length);
         if (write_page(address, data, (uint16_t)n) != IF_OK) return IF_ERR;
         address += n;
         data += n;

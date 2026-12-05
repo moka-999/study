@@ -30,6 +30,7 @@
 
 /* W25Q256 固定容量与最小擦除单位。这里重复声明是为了让布局可独立审查。 */
 #define FLASH_LAYOUT_TOTAL_SIZE             0x02000000UL
+#define FLASH_LAYOUT_PAGE_SIZE 256U
 #define FLASH_LAYOUT_SECTOR_SIZE            0x00001000UL
 
 #define FLASH_LAYOUT_METADATA_BASE          0x00000000UL
@@ -64,6 +65,19 @@
 
 #define FLASH_LAYOUT_SELF_TEST_BASE         0x01FF0000UL
 #define FLASH_LAYOUT_SELF_TEST_SIZE         0x00010000UL
+
+/* Boot 和 App 使用相同的页边界与 OTA 地址范围。先限界再做减法，防止地址回绕。 */
+static inline uint32_t flash_layout_page_chunk(uint32_t address, uint32_t remaining)
+{
+    uint32_t room = FLASH_LAYOUT_PAGE_SIZE - address % FLASH_LAYOUT_PAGE_SIZE;
+    return remaining < room ? remaining : room;
+}
+
+static inline int flash_layout_ota_contains(uint32_t address, uint32_t length)
+{
+    const uint32_t end = FLASH_LAYOUT_RESERVED_FIRMWARE_BASE + FLASH_LAYOUT_RESERVED_FIRMWARE_SIZE;
+    return length != 0U && address >= FLASH_LAYOUT_RESERVED_FIRMWARE_BASE && address < end && length <= end - address;
+}
 
 /* 记录公共格式。Magic 的内存字节序为 ASCII "B1RC"。 */
 #define FLASH_RECORD_MAGIC                  0x43523142UL

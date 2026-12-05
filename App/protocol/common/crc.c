@@ -44,12 +44,7 @@ static const uint16_t _table[256] = {
 /* ── 查表法 CRC16 (可流式累加, 调用者管理初始值) ── */
 uint16_t crc16_modbus(const uint8_t *data, uint16_t len)
 {
-    uint16_t crc = 0xFFFF;
-    while (len--) {
-        uint8_t idx = (crc ^ *data++) & 0xFF;
-        crc = (crc >> 8) ^ _table[idx];
-    }
-    return crc;
+    return crc16_modbus_continue(0xffffU, data, len);
 }
 
 /* ── 流式续算: 从已有 crc 继续, 用于非连续缓冲区 ── */

@@ -270,16 +270,8 @@ def main() -> None:
     # 源码合同仅锁住关键入口，不能代替真实执行C代码。
     assert "FLASH_STORE_ERR_UNSUPPORTED" in HEADER
     assert "SLOT_UNSUPPORTED" in SOURCE and "check_unknown_record" in SOURCE
-    slot_source = SOURCE.split("static slot_state_t read_slot(", 1)[1].split("static slot_state_t read_legacy_fru_slot(", 1)[0]
-    assert slot_source.index("record_payload_is_valid(area, payload)") < slot_source.index("return SLOT_VALID")
-    assert "memcpy(&aligned, payload, area->payload_size);" in SOURCE
-    fru_load_source = SOURCE.split("int fru_info_load(", 1)[1].split("int fru_info_save(", 1)[0]
-    assert "generation_is_newer(legacy_generation, current_generation)" in fru_load_source
-    assert "return FLASH_STORE_ERR_LEGACY;" in fru_load_source
+    # C 实现的选代、读写保护和实际 I/O 次数由 verify_boot_ip_record.py 验证。
     assert "load_result != FLASH_STORE_ERR_LEGACY" in BOOT
-    save_source = SOURCE.split("static int save_record(", 1)[1].split("int firmware_version_load(", 1)[0]
-    assert save_source.index("read_legacy_slot") < save_source.index("flash->write(")
-    assert save_source.index("FLASH_STORE_ERR_UNSUPPORTED") < save_source.index("flash->write(")
     assert "if (destination[0] != '\\0') return 0;" in BOOT
     assert "fru_info_load_legacy_v1" in BOOT and "firmware_version_current" not in QUERY
     assert "fru_info_load_legacy_v1" not in QUERY and "fru_info_save(" not in QUERY

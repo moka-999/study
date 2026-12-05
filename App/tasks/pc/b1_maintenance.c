@@ -98,9 +98,7 @@ static void confirm_if_ready(void)
 {
     if (s_can_feed || !s_business_ready || !task_watchdog_services_ready()) return;
     if (flash_transaction_begin(100U) != 0) return;
-    b1_ota_state_t state;
-    if (b1_ota_status(&s_io, &state) == 0 && (state.phase != B1_OTA_TRIAL || b1_ota_confirm(&s_io) == 0))
-        s_can_feed = 1;
+    if (b1_ota_confirm(&s_io) == 0) s_can_feed = 1;
     flash_transaction_end();
 }
 
@@ -240,45 +238,59 @@ static const char *begin(const cJSON *root, const char *id)
     return NULL;
 }
 
+static const char *write_chunk(const cJSON *root)
+{
+    static uint8_t chunk[CHUNK_BYTES]; /* 唯一维护任务顺序复用。 */
+    uint32_t offset;
+    uint32_t size = decode64(str_field(root, "data"), chunk, sizeof(chunk));
+    if (!u32_field(root, "offset", &offset) || offset != s_transfer.offset || !size ||
+        size > s_transfer.length - offset)
+        return "invalidOffset";
+    if (flash_transaction_begin(1000U) != 0) return "storageError";
+    int rc = b1_ota_write(&s_io, s_transfer.slot, offset - B1_OTA_HEADER_BYTES, chunk, size);
+    flash_transaction_end();
+    if (rc) {
+        release_transfer();
+        return "storageError";
+    }
+    s_transfer.offset += size;
+    s_transfer.last_write = xTaskGetTickCount();
+    return NULL;
+}
+
+static const char *finish_transfer(void)
+{
+    if (s_transfer.offset != s_transfer.length) return "incomplete";
+    if (flash_transaction_begin(1000U) != 0) return "storageError";
+    int rc = b1_ota_finish(&s_io, s_transfer.slot);
+    flash_transaction_end();
+    if (rc) {
+        release_transfer();
+        return "packageRejected";
+    }
+    s_transfer.reboot = 1;
+    return NULL;
+}
+
 static const char *transfer(const cJSON *root, uint16_t *cmd, char *json, size_t capacity)
 {
-    static uint8_t chunk[CHUNK_BYTES]; /* 由唯一维护任务顺序复用。 */
     const char *action = str_field(root, "action"), *id = str_field(root, "packageId");
+    const char *error = NULL;
     if (!strcmp(action, "query")) return query(id, json, capacity, cmd) == 0 ? NULL : "storageError";
     if (!strcmp(action, "begin")) {
-        const char *error = begin(root, id);
-        if (error) return error;
+        error = begin(root, id);
+    } else if (!b1_maintenance_active() || !*id || strcmp(id, s_transfer.package_id)) {
+        return "invalidState";
+    } else if (!strcmp(action, "cancel")) {
+        release_transfer();
+    } else if (!strcmp(action, "write")) {
+        error = write_chunk(root);
+    } else if (!strcmp(action, "finish")) {
+        error = finish_transfer();
     } else {
-        if (!b1_maintenance_active() || !*id || strcmp(id, s_transfer.package_id)) return "invalidState";
-        if (!strcmp(action, "cancel"))
-            release_transfer();
-        else if (!strcmp(action, "write")) {
-            uint32_t offset, n = decode64(str_field(root, "data"), chunk, sizeof(chunk));
-            if (!u32_field(root, "offset", &offset) || offset != s_transfer.offset || !n ||
-                n > s_transfer.length - offset)
-                return "invalidOffset";
-            if (flash_transaction_begin(1000U) != 0) return "storageError";
-            int rc = b1_ota_write(&s_io, s_transfer.slot, offset - B1_OTA_HEADER_BYTES, chunk, n);
-            flash_transaction_end();
-            if (rc) {
-                release_transfer();
-                return "storageError";
-            }
-            s_transfer.offset += n;
-            s_transfer.last_write = xTaskGetTickCount();
-        } else if (!strcmp(action, "finish")) {
-            if (s_transfer.offset != s_transfer.length) return "incomplete";
-            if (flash_transaction_begin(1000U) != 0) return "storageError";
-            int rc = b1_ota_finish(&s_io, s_transfer.slot);
-            flash_transaction_end();
-            if (rc) {
-                release_transfer();
-                return "packageRejected";
-            }
-            s_transfer.reboot = 1;
-        } else
-            return "notSupported";
+        return "notSupported";
     }
+    if (error) return error;
     snprintf(json, capacity, "{\"status\":\"ok\",\"state\":\"%s\",\"nextOffset\":%lu}",
              s_transfer.reboot         ? "pending"
              : b1_maintenance_active() ? "uploading"

@@ -1,3 +1,5 @@
+#include "FreeRTOS.h"
+#include "queue.h"
 #include "pc_session.h"
 /* Single-threaded QEMU ports for tests that drive the real PC dispatcher, power
  * sequencer, RK link, and round/site state machines. Each suite starts at reset. */
@@ -67,8 +69,15 @@ static unsigned console_timing_writes;
 static uint16_t console_timing_command;
 static uint32_t console_timing_value;
 static idd_stats_t stats;
-QueueHandle_t rkRequestQueue = (QueueHandle_t)1;
-QueueHandle_t rkResponseQueue = (QueueHandle_t)2;
+#define FIXTURE_REQUEST_QUEUE ((QueueHandle_t)1)
+#define FIXTURE_RESPONSE_QUEUE ((QueueHandle_t)2)
+
+QueueHandle_t xQueueGenericCreate(UBaseType_t count, UBaseType_t size, uint8_t type)
+{
+    if (count != 8U || type != queueQUEUE_TYPE_BASE) return NULL;
+    if (size == sizeof(rk_request_t)) return FIXTURE_REQUEST_QUEUE;
+    return size == sizeof(rk_response_t) ? FIXTURE_RESPONSE_QUEUE : NULL;
+}
 
 static void message(const char *text)
 {
@@ -105,14 +114,14 @@ uint32_t HAL_GetTick(void)
 }
 BaseType_t xQueueGenericSend(QueueHandle_t queue, const void *data, TickType_t ticks, BaseType_t direction)
 {
-    CHECK(queue == rkRequestQueue && ticks == 0 && direction == queueSEND_TO_BACK);
+    CHECK(queue == FIXTURE_REQUEST_QUEUE && ticks == 0 && direction == queueSEND_TO_BACK);
     queued_request = *(const rk_request_t *)data;
     ++queue_calls;
     return pdTRUE;
 }
 BaseType_t xQueueReceive(QueueHandle_t queue, void *data, TickType_t ticks)
 {
-    CHECK(queue == rkResponseQueue && !ticks);
+    CHECK(queue == FIXTURE_RESPONSE_QUEUE && !ticks);
     if (!response_ready) return pdFALSE;
     *(rk_response_t *)data = queued_response;
     response_ready = 0;
@@ -522,7 +531,7 @@ static void round_command(uint16_t command, const char *json, const char *status
     cJSON_Delete(body);
 }
 
-static void deliver_round_chip_info(unsigned mib)
+static void observe_round_chip_info(unsigned mib)
 {
     const char type[] = "LPDDR4X, test\n";
     rk_ddr_capacity_observe(false, NULL, 0);
@@ -532,6 +541,11 @@ static void deliver_round_chip_info(unsigned mib)
         int size = snprintf(line, sizeof(line), "channel[%u] Size=%uMB\n", channel, mib);
         rk_ddr_capacity_observe(true, (const uint8_t *)line, size);
     }
+}
+
+static void deliver_round_chip_info(unsigned mib)
+{
+    observe_round_chip_info(mib);
     pc_dispatch_response_t response;
     CHECK(pc_dispatch_next_response(82, &response) == PC_DISPATCH_RESPONSE_READY);
     cJSON_Delete(decode(&response, PC_COMMAND_CHIP_INFO, 82));

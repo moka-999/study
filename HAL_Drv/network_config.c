@@ -9,8 +9,6 @@
 #include <string.h>
 
 extern struct netif gnetif;
-extern ip4_addr_t ipaddr, netmask, gw;
-extern uint8_t IP_ADDRESS[4], NETMASK_ADDRESS[4], GATEWAY_ADDRESS[4];
 
 /* 与 B2 当前运行地址分开保存；诊断任务只读此 RAM 副本，不等待 QSPI。 */
 static uint8_t s_boot_ip[4];
@@ -66,11 +64,6 @@ static void apply_in_tcpip(void *argument)
 {
     (void)argument;
     netif_set_addr(&gnetif, &s_change.ip, &s_change.mask, &s_change.gateway);
-    ipaddr = s_change.ip; netmask = s_change.mask; gw = s_change.gateway;
-    memcpy(IP_ADDRESS, &s_change.ip.addr, sizeof(IP_ADDRESS));
-    NETMASK_ADDRESS[0] = 255U; NETMASK_ADDRESS[1] = 255U;
-    NETMASK_ADDRESS[2] = 255U; NETMASK_ADDRESS[3] = 0U;
-    memset(GATEWAY_ADDRESS, 0, 4U);
     /* netif_set_addr负责ARP/IP状态通知；保持INADDR_ANY的8888监听socket。 */
     (void)xSemaphoreGive(s_change.completed);
 }

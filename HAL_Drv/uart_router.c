@@ -3,6 +3,7 @@
  * 不解释PC/RK协议；断流以UART_RX_GAP通知唯一消费者重置组帧状态。
  */
 #include "uart_router.h"
+#include "byte_ring.h"
 #include "uart_hw.h"
 #include "main.h"
 #include "FreeRTOS.h"
@@ -166,10 +167,7 @@ static int read_protocol_bytes(uart_slot_t *slot, uint8_t *buffer, size_t capaci
             break;
         }
     }
-    size_t first = UART_RK_PROTOCOL_RX_CAPACITY - head;
-    if (first > length) first = length;
-    memcpy(buffer, s_rk_rx.bytes + head, first);
-    memcpy(buffer + first, s_rk_rx.bytes, length - first);
+    byte_ring_read(s_rk_rx.bytes, UART_RK_PROTOCOL_RX_CAPACITY, head, buffer, length);
     s_rk_rx.head = (head + length) % UART_RK_PROTOCOL_RX_CAPACITY;
     s_rk_rx.count -= length;
     if (!s_rk_rx.count) {
@@ -183,10 +181,7 @@ static int read_protocol_bytes(uart_slot_t *slot, uint8_t *buffer, size_t capaci
 static void append_debug_bytes(const uint8_t *data, size_t length)
 {
     size_t tail = (s_debug_rx.head + s_debug_rx.count) % UART_RK_LOG_RX_CAPACITY;
-    size_t first = UART_RK_LOG_RX_CAPACITY - tail;
-    if (first > length) first = length;
-    memcpy(s_debug_rx.bytes + tail, data, first);
-    memcpy(s_debug_rx.bytes, data + first, length - first);
+    byte_ring_write(s_debug_rx.bytes, UART_RK_LOG_RX_CAPACITY, tail, data, length);
     s_debug_rx.count += length;
 }
 
@@ -359,10 +354,7 @@ static int read_debug_bytes(uart_slot_t *slot, uint8_t *buffer, size_t capacity)
         return UART_RX_GAP;
     }
     if (length > capacity) length = capacity;
-    size_t first = UART_RK_LOG_RX_CAPACITY - s_debug_rx.head;
-    if (first > length) first = length;
-    memcpy(buffer, s_debug_rx.bytes + s_debug_rx.head, first);
-    memcpy(buffer + first, s_debug_rx.bytes, length - first);
+    byte_ring_read(s_debug_rx.bytes, UART_RK_LOG_RX_CAPACITY, s_debug_rx.head, buffer, length);
     s_debug_rx.head = (s_debug_rx.head + length) % UART_RK_LOG_RX_CAPACITY;
     s_debug_rx.count -= length;
     if (!s_debug_rx.count) {

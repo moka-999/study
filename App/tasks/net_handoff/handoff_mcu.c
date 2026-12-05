@@ -5,18 +5,12 @@
 #endif
 #include "handoff_rk.h"
 #include "handoff_state.h"
+#include "handoff_bridge.h"
 #include "serial_net.h"
-#include "ip_guard.h"
-#include "net_mux.h"
 #include "board_network_config.h"
 #include "FreeRTOS.h"
 #include "task.h"
-#include "queue.h"
-#include "semphr.h"
 #include "lwip/tcpip.h"
-#include "lwip/netif.h"
-#include "lwip/pbuf.h"
-#include "lwip/etharp.h"
 #include "main.h"
 #include "uart_router.h"
 #include "pwr_ctrl.h"
@@ -32,10 +26,7 @@
 #include <string.h>
 #include <stdio.h>
 
-#define HANDOFF_RX_DEPTH 8U
 #define HANDOFF_PARSER_IDLE_MS 1000U
-#define HANDOFF_TX_WAIT_MS 2500U
-#define HANDOFF_TX_POLL_MS 10U
 #define HANDOFF_UART_BATCH 8U
 #define HANDOFF_IDLE_WAIT_MS 1U
 #define HANDOFF_LOG_SIZE 128U
@@ -52,24 +43,14 @@ typedef enum {
     HANDOFF_BOOT_PROBE = 0, HANDOFF_BOOT_WAIT_TX, HANDOFF_BOOT_EDK, HANDOFF_BOOT_FAILED
 } handoff_boot_phase_t;
 
-typedef struct { uint16_t length; uint8_t data[SN_ETH_MAX]; } handoff_packet_t;
 typedef enum { NETWORK_NONE = 0, NETWORK_WITHDRAW, NETWORK_RESTORE, NETWORK_DRAIN } network_operation_t;
 static handoff_state_t s_state;
 static volatile handoff_command_t s_command;
-static volatile uint8_t s_reset_stream, s_active;
+static volatile uint8_t s_reset_stream;
 static volatile uint8_t s_stopping;
 static volatile handoff_boot_phase_t s_boot_phase;
-static QueueHandle_t s_rx_queue;
-static SemaphoreHandle_t s_tx_done;
-static struct netif *s_netif;
-static uint8_t s_mac[6];
-static ip4_addr_t s_ip, s_mask, s_gateway;
-static uint8_t s_saved;
 static volatile network_operation_t s_network_operation;
 static volatile uint8_t s_network_pending, s_network_done, s_network_ok;
-static volatile uint8_t s_tx_pending;
-static volatile err_t s_tx_result;
-static handoff_packet_t s_tx, s_rx;
 static sn_server_t s_server;
 static sn_parser_t s_parser;
 static sn_frame_t s_request, s_response;
@@ -120,14 +101,14 @@ static void report(const char *event)
     static const char *const shared_names[] = {
         "mcu", "armed", "prepare", "shared", "quiesce", "ready", "edkIdle"
     };
-    ip4_addr_t address = s_saved ? s_ip : (s_netif ? *netif_ip4_addr(s_netif) : (ip4_addr_t){0});
+    uint8_t address[4], mac[6];
+    handoff_bridge_address(address, mac);
     int count = snprintf(s_report, sizeof(s_report),
-        "[handoff] %s phase=%s ip=%u.%u.%u.%u rkMAC=%02X:%02X:%02X:%02X:%02X:%02X session=%lu\r\n", event,
-        B1_SERIAL_NET_KEEP_TCP ? shared_names[s_state.phase] : names[s_state.phase],
-        (unsigned)ip4_addr1(&address), (unsigned)ip4_addr2(&address),
-        (unsigned)ip4_addr3(&address), (unsigned)ip4_addr4(&address),
-        (unsigned)s_mac[0], (unsigned)s_mac[1], (unsigned)s_mac[2],
-        (unsigned)s_mac[3], (unsigned)s_mac[4], (unsigned)s_mac[5], (unsigned long)s_state.session);
+                         "[handoff] %s phase=%s ip=%u.%u.%u.%u rkMAC=%02X:%02X:%02X:%02X:%02X:%02X session=%lu\r\n",
+                         event, B1_SERIAL_NET_KEEP_TCP ? shared_names[s_state.phase] : names[s_state.phase],
+                         (unsigned)address[0], (unsigned)address[1], (unsigned)address[2], (unsigned)address[3],
+                         (unsigned)mac[0], (unsigned)mac[1], (unsigned)mac[2], (unsigned)mac[3], (unsigned)mac[4],
+                         (unsigned)mac[5], (unsigned long)s_state.session);
     s_report_length = count > 0 && count < (int)sizeof(s_report) ? (size_t)count : 0U;
 }
 
@@ -137,25 +118,6 @@ static void flush_report(void)
     /* 0表示控制回复或TX拥塞，留待下轮；1已入队，-1切换来源或尚未启动则取消。 */
     int result = log_console_write_status(s_report, s_report_length);
     if (result != 0) s_report_length = 0U;
-}
-
-int handoff_mcu_prepare(void)
-{
-    s_rx_queue = xQueueCreate(HANDOFF_RX_DEPTH, sizeof(handoff_packet_t));
-    s_tx_done = xSemaphoreCreateBinary();
-    return s_rx_queue != NULL && s_tx_done != NULL;
-}
-
-void handoff_mcu_attach(struct netif *netif)
-{
-    memcpy(s_mac, netif->hwaddr, sizeof(s_mac));
-    /* MCU为02开头，RK虚拟网卡为同尾部06开头；两者均为本地单播地址。 */
-    s_mac[0] = 0x06U;
-    ETH->MACA1LR = (uint32_t)s_mac[0] | (uint32_t)s_mac[1] << 8 |
-                   (uint32_t)s_mac[2] << 16 | (uint32_t)s_mac[3] << 24;
-    ETH->MACA1HR = ETH_MACA1HR_AE | (uint32_t)s_mac[4] | (uint32_t)s_mac[5] << 8;
-    ETH->MACPFR |= ETH_MACPFR_PM;
-    s_netif = netif;
 }
 
 int handoff_mcu_console_request(handoff_command_t command)
@@ -185,7 +147,7 @@ void handoff_mcu_stop(void)
 {
     taskENTER_CRITICAL();
     s_stopping = 1U;
-    s_active = 0U;
+    handoff_bridge_set_active(0);
     s_command = HANDOFF_COMMAND_NONE;
     s_slt.waiting_off = 0U;
     taskEXIT_CRITICAL();
@@ -194,10 +156,10 @@ void handoff_mcu_stop(void)
 int handoff_slt_begin(uint32_t cookie)
 {
     pwr_ctrl_state_t power = pwr_ctrl_get_state();
-    if (!B1_SERIAL_NET_KEEP_TCP || !cookie || !s_netif || handoff_mcu_busy() ||
-        s_command != HANDOFF_COMMAND_NONE || pc_power_service_busy() ||
-        pc_test_service_busy() || !rk_task_handoff_idle() ||
-        (power != PWR_CTRL_STATE_OFF && power != PWR_CTRL_STATE_ON)) return 0;
+    if (!B1_SERIAL_NET_KEEP_TCP || !cookie || !handoff_bridge_attached() || handoff_mcu_busy() ||
+        s_command != HANDOFF_COMMAND_NONE || pc_power_service_busy() || pc_test_service_busy() ||
+        !rk_task_handoff_idle() || (power != PWR_CTRL_STATE_OFF && power != PWR_CTRL_STATE_ON))
+        return 0;
     taskENTER_CRITICAL();
     s_slt.cookie = cookie;
     s_slt.waiting_off = 1U;
@@ -263,38 +225,18 @@ static void network_callback(void *unused)
 {
     int ok = 0;
     (void)unused;
-    if (s_netif && s_network_operation == NETWORK_WITHDRAW &&
-        s_state.phase == HANDOFF_WITHDRAWING && (B1_SERIAL_NET_KEEP_TCP || handoff_eth_tx_idle()) &&
-        !ip4_addr_isany_val(*netif_ip4_addr(s_netif))) {
-        s_ip = *netif_ip4_addr(s_netif);
-        s_mask = *netif_ip4_netmask(s_netif);
-        s_gateway = *netif_ip4_gw(s_netif);
-        s_saved = 1U;
-        if (!B1_SERIAL_NET_KEEP_TCP) {
-            ip4_addr_t zero = {0};
-            etharp_cleanup_netif(s_netif);
-            netif_set_addr(s_netif, &zero, &zero, &zero);
-        } else if (netif_is_link_up(s_netif)) {
-            /* 将上一版独占模式留下的06地址缓存更新为MCU物理MAC。 */
-            (void)etharp_gratuitous(s_netif);
-        }
-        ok = 1;
-    } else if (s_network_operation == NETWORK_DRAIN && !s_tx_pending &&
-               (B1_SERIAL_NET_KEEP_TCP || handoff_eth_tx_idle())) {
-        ok = 1;
-    } else if (s_netif && s_network_operation == NETWORK_RESTORE &&
-               !s_tx_pending && (B1_SERIAL_NET_KEEP_TCP || handoff_eth_tx_idle())) {
-        /* 共存只等RK的tcpip回调结束，已入ETH的pbuf由驱动持有引用；
-         * 地址不变，无须等PC连续流量排空。独占模式仍须证明DMA全部发完。 */
-        if (s_saved) {
-            if (!B1_SERIAL_NET_KEEP_TCP) {
-                etharp_cleanup_netif(s_netif);
-                netif_set_addr(s_netif, &s_ip, &s_mask, &s_gateway);
-                if (netif_is_link_up(s_netif)) (void)etharp_gratuitous(s_netif);
-            }
-            s_saved = 0U;
-        }
-        ok = 1;
+    switch (s_network_operation) {
+    case NETWORK_WITHDRAW:
+        ok = s_state.phase == HANDOFF_WITHDRAWING && handoff_bridge_withdraw();
+        break;
+    case NETWORK_DRAIN:
+        ok = handoff_bridge_drained();
+        break;
+    case NETWORK_RESTORE:
+        ok = handoff_bridge_restore();
+        break;
+    default:
+        break;
     }
     s_network_ok = (uint8_t)ok;
     s_network_done = 1U;
@@ -349,10 +291,10 @@ void handoff_mcu_tcp_poll(int connected, int listener_open)
                  s_state.phase == HANDOFF_OWNED) (void)handoff_state_cancel(&s_state, 1);
     }
     if (!(s_state.phase == HANDOFF_EDK_IDLE && off) && handoff_state_power(&s_state, on, off)) {
-        s_active = 0U;
+        handoff_bridge_set_active(0);
         if (s_state.phase == HANDOFF_NORMAL) s_reset_stream = 1U;
     }
-    if (s_state.phase == HANDOFF_RELEASING) s_active = 0U;
+    if (s_state.phase == HANDOFF_RELEASING) handoff_bridge_set_active(0);
     taskEXIT_CRITICAL();
 
     if (s_network_done) {
@@ -396,95 +338,8 @@ void handoff_mcu_tcp_poll(int connected, int listener_open)
     flush_report();
 }
 
-int handoff_mcu_input(struct pbuf *p)
-{
-    uint8_t header[14];
-    static const uint8_t broadcast[6] = {255,255,255,255,255,255};
-    if (!s_netif || p->tot_len < sizeof(header) ||
-        pbuf_copy_partial(p, header, sizeof(header), 0) != sizeof(header)) return 0;
-    int ours = memcmp(header, s_mac, 6U) == 0;
-    if (B1_SERIAL_NET_KEEP_TCP) {
-        if (!s_active || pwr_ctrl_get_state() != PWR_CTRL_STATE_ON) {
-            /* 旧ARP缓存仍可能指向06；关闭RK分流后PC也能直接使用现有连接。 */
-            return ours && pbuf_take(p, s_netif->hwaddr, sizeof(s_mac)) != ERR_OK;
-        }
-        if (p->tot_len > SN_ETH_MAX) return 1;
-        s_rx.length = p->tot_len;
-        if (pbuf_copy_partial(p, s_rx.data, p->tot_len, 0) != p->tot_len) return 1;
-        net_mux_rx_t route = net_mux_rx(s_rx.data, s_rx.length, s_netif->hwaddr, s_mac,
-                                        (const uint8_t *)&s_ip.addr, B1_PC_TCP_PORT, B1_DEBUG_TCP_PORT);
-        if (route == NET_MUX_RK || route == NET_MUX_BOTH) {
-            taskENTER_CRITICAL();
-            if (s_active) (void)xQueueSend(s_rx_queue, &s_rx, 0U);
-            taskEXIT_CRITICAL();
-        }
-        if (route == NET_MUX_DROP || route == NET_MUX_RK) return 1;
-        /* 仅改以太网头，不改变TCP字节、序号或校验和；原pbuf仍交给lwIP。 */
-        return ours && pbuf_take(p, s_netif->hwaddr, sizeof(s_mac)) != ERR_OK;
-    }
-    int bcast = memcmp(header, broadcast, 6U) == 0;
-    int mcast = header[0] == 1U && header[1] == 0U && header[2] == 0x5EU && header[3] < 0x80U;
-    if (!ours && !bcast && !mcast) return 0;
-    if (!s_active || pwr_ctrl_get_state() != PWR_CTRL_STATE_ON || p->tot_len > SN_ETH_MAX) return ours;
-    s_rx.length = p->tot_len;
-    if (pbuf_copy_partial(p, s_rx.data, p->tot_len, 0) != p->tot_len ||
-        !sn_ip_guard_rx(s_rx.data, s_rx.length, s_mac, (const uint8_t *)&s_ip.addr)) return ours;
-    taskENTER_CRITICAL();
-    if (s_active) (void)xQueueSend(s_rx_queue, &s_rx, 0U);
-    taskEXIT_CRITICAL();
-    return ours;
-}
-
-/* 仅tcpip线程触碰linkoutput；关闭bridge后，已经排队但尚未发出的包直接丢弃。 */
-static void transmit_callback(void *unused)
-{
-    struct pbuf *p = NULL;
-    err_t result = ERR_IF;
-    (void)unused;
-    if (s_active && s_netif && netif_is_link_up(s_netif) &&
-        pwr_ctrl_get_state() == PWR_CTRL_STATE_ON) {
-        p = pbuf_alloc(PBUF_RAW, s_tx.length, PBUF_RAM);
-        result = p ? pbuf_take(p, s_tx.data, s_tx.length) : ERR_MEM;
-        if (result == ERR_OK) result = s_netif->linkoutput(s_netif, p);
-        if (p) pbuf_free(p);
-    }
-    taskENTER_CRITICAL();
-    s_tx_result = result;
-    s_tx_pending = 0U;
-    (void)xSemaphoreGive(s_tx_done);
-    taskEXIT_CRITICAL();
-}
-
-static uint8_t transmit(const sn_frame_t *q)
-{
-    if (!s_active || !s_netif || !netif_is_link_up(s_netif) || s_tx_pending) return SN_NOT_READY;
-    if (!sn_ip_guard_tx(q->data, q->length, s_mac, (const uint8_t *)&s_ip.addr)) return SN_INVALID;
-    (void)xSemaphoreTake(s_tx_done, 0U);
-    memcpy(s_tx.data, q->data, q->length);
-    s_tx.length = q->length;
-    if (B1_SERIAL_NET_KEEP_TCP) {
-        net_mux_tx_t route = net_mux_tx(s_tx.data, s_tx.length, s_netif->hwaddr, s_mac,
-                                        (const uint8_t *)&s_ip.addr, B1_PC_TCP_PORT, B1_DEBUG_TCP_PORT);
-        if (route == NET_MUX_SUPPRESS) return SN_OK;
-        if (route != NET_MUX_SEND) return SN_INVALID;
-    }
-    s_tx_pending = 1U;
-    if (tcpip_try_callback(transmit_callback, NULL) != ERR_OK) {
-        s_tx_pending = 0U;
-        return SN_IO_ERROR;
-    }
-    /* 有界等待期间仍推进RK健康标志；超时保留callback对缓冲的所有权。 */
-    for (unsigned elapsed = 0U; elapsed < HANDOFF_TX_WAIT_MS; elapsed += HANDOFF_TX_POLL_MS) {
-        if (xSemaphoreTake(s_tx_done, pdMS_TO_TICKS(HANDOFF_TX_POLL_MS)) == pdTRUE)
-            return s_tx_result == ERR_OK ? SN_OK : SN_IO_ERROR;
-        task_watchdog_progress(TASK_WATCHDOG_RK);
-    }
-    return SN_IO_ERROR;
-}
-
 static void execute(void *unused, const sn_frame_t *q, sn_frame_t *r)
 {
-    static handoff_packet_t packet;
     (void)unused;
     r->status = SN_INVALID;
     if (q->op == SN_HELLO && q->length == SN_RATE_REQUEST_SIZE) {
@@ -503,25 +358,18 @@ static void execute(void *unused, const sn_frame_t *q, sn_frame_t *r)
     if (q->op == SN_HELLO) {
         taskENTER_CRITICAL();
         r->status = handoff_state_hello(&s_state, q->session);
-        if (r->status == SN_OK) s_active = 1U;
+        if (r->status == SN_OK) handoff_bridge_set_active(1);
         taskEXIT_CRITICAL();
         if (r->status != SN_OK) return;
-        memcpy(r->data + SN_HELLO_MAC_OFFSET, s_mac, sizeof(s_mac));
-        r->data[SN_HELLO_LINK_OFFSET] = netif_is_link_up(s_netif) ? 1U : 0U;
-        r->data[SN_HELLO_MTU_OFFSET] = (uint8_t)SN_MTU;
-        r->data[SN_HELLO_MTU_OFFSET + 1U] = (uint8_t)(SN_MTU >> 8);
-        memcpy(r->data + SN_HELLO_IP_OFFSET, &s_ip.addr, 4U);
-        memcpy(r->data + SN_HELLO_MASK_OFFSET, &s_mask.addr, 4U);
-        memcpy(r->data + SN_HELLO_GATEWAY_OFFSET, &s_gateway.addr, 4U);
-        r->length = SN_HELLO_INFO_SIZE;
+        handoff_bridge_hello(r);
         return;
     }
     if (q->op == SN_RELEASE) {
         taskENTER_CRITICAL();
         r->status = handoff_state_release(&s_state, q->session);
-        if (r->status != SN_INVALID) s_active = 0U;
+        if (r->status != SN_INVALID) handoff_bridge_set_active(0);
         taskEXIT_CRITICAL();
-        if (r->status != SN_INVALID) xQueueReset(s_rx_queue);
+        if (r->status != SN_INVALID) handoff_bridge_clear_rx();
         return;
     }
     if (!s_state.authorized || s_state.session != q->session || s_state.phase != HANDOFF_OWNED) {
@@ -529,18 +377,13 @@ static void execute(void *unused, const sn_frame_t *q, sn_frame_t *r)
         return;
     }
     if (q->op == SN_RESET || q->op == SN_STOP) {
-        s_active = 0U;
-        xQueueReset(s_rx_queue);
-        s_active = q->op == SN_RESET;
+        handoff_bridge_set_active(0);
+        handoff_bridge_clear_rx();
+        handoff_bridge_set_active(q->op == SN_RESET);
         r->status = SN_OK;
-    } else if (q->op == SN_SEND) r->status = transmit(q);
+    } else if (q->op == SN_SEND) r->status = handoff_bridge_transmit(q);
     else if (q->op == SN_POLL) {
-        r->status = s_active && netif_is_link_up(s_netif) ? SN_EMPTY : SN_NOT_READY;
-        if (r->status == SN_EMPTY && xQueueReceive(s_rx_queue, &packet, 0U) == pdTRUE) {
-            r->length = packet.length;
-            memcpy(r->data, packet.data, packet.length);
-            r->status = SN_OK;
-        }
+        handoff_bridge_poll(r);
     }
 }
 
@@ -666,7 +509,7 @@ int handoff_mcu_rk_poll(void)
         s_boot_phase = HANDOFF_BOOT_PROBE;
         if (s_state.phase == HANDOFF_ARMED)
             (void)rk_link_ready_begin(slt_reserved() ? s_slt.cookie : HANDOFF_SPL_READY_TOKEN);
-        xQueueReset(s_rx_queue);
+        handoff_bridge_clear_rx();
         s_reset_stream = 0U;
         if (slt_reserved() && s_state.phase == HANDOFF_NORMAL &&
             pwr_ctrl_get_state() == PWR_CTRL_STATE_OFF) s_slt.finished = 1U;

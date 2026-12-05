@@ -1,5 +1,5 @@
 #include "b2_task.h"
-#include "b2_state_machine.h"
+#include "b2_protocol.h"
 #include "b2_service.h"
 #include "b2_spi.h"
 #include "FreeRTOS.h"
@@ -11,7 +11,6 @@
 
 static b2_link_diagnostics_t s_diagnostics;
 /* 固定缓冲不占任务栈，不进行每帧malloc；只保留上一请求及应答，不做历史重放表。 */
-static b2_state_machine_t s_parser;
 static b2_spi_packet_t s_packet;
 static uint8_t s_previous[B2_MAX_FRAME];
 static size_t s_previous_length;
@@ -28,12 +27,8 @@ static void handle_packet(void)
 {
 
     b2_request_t request;
-    //重置状态机
-    b2_sm_begin(&s_parser);
-    //将收到的每个字节喂入状态机
-    for (size_t i = 0U; i < s_packet.length; ++i) b2_sm_feed(&s_parser, s_packet.data[i]);
-    //状态机结束后尝试解码请求，如果失败则增加诊断计数器并返回
-    if (!b2_sm_end(&s_parser, &request)) {
+    /* SPI delivers exactly one completed CS transaction, including its length. */
+    if (!b2_request_decode(s_packet.data, s_packet.length, &request)) {
         taskENTER_CRITICAL(); ++s_diagnostics.invalid_frames; taskEXIT_CRITICAL();
         return;
     }

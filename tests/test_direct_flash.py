@@ -37,6 +37,19 @@ def merged_image():
 
 
 class FlashTests(unittest.TestCase):
+    def test_thumb_entry_matches_host_tool_address_bounds(self):
+        data = bytearray(merged_image())
+        entry = (flash.FLASH_BASE + len(data)) | 1
+        struct.pack_into("<I", data, flash.APP_OFFSET + 4, entry)
+        with tempfile.TemporaryDirectory() as name:
+            image = Path(name) / "image.bin"
+            write_image(image, data)
+            with self.assertRaises(RuntimeError):
+                flash.check_image(image, "b1-h743")
+            data.append(0)
+            write_image(image, data)
+            self.assertEqual(data, flash.check_image(image, "b1-h743"))
+
     def test_probe_selection(self):
         listing = "ST-LINK SN : " + SERIAL
         self.assertEqual(flash.select_serial(listing, ""), SERIAL)

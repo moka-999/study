@@ -20,7 +20,7 @@ def main():
     App/protocol/pc/pc_dispatch.c App/protocol/pc/pc_protocol.c App/protocol/pc/pc_command_response.c
     App/protocol/pc/pc_request_fields.c
     App/protocol/pc/pc_request_schema.c App/protocol/pc/pc_test_message.c App/protocol/pc/pc_test_service.c
-    App/protocol/pc/pc_test_adapter.c
+    App/protocol/pc/pc_test_adapter.c App/protocol/pc/test_round.c App/protocol/pc/test_stop.c
     Core/Src/b1_power_board.c Core/Src/b1_test_board.c
     App/protocol/pc/pc_site_control.c App/protocol/pc/pc_power_service.c App/protocol/pc/pc_shmoo.c
     App/tasks/rk/rk_link.c App/protocol/rk/frame.c App/protocol/common/crc.c HAL_Drv/ddr_power.c

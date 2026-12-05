@@ -155,9 +155,9 @@ def main() -> None:
     training_request = power_control.split(
         "pwr_ctrl_result_t pwr_ctrl_request_training_on(", 1)[1].split(
         "pwr_ctrl_result_t pwr_ctrl_request_off(", 1)[0]
-    require(training_request.index("s_state != PWR_CTRL_STATE_OFF") <
+    require(training_request.index("can_start()") <
             training_request.index("ddr_power_configure_training") <
-            training_request.index("pwr_ctrl_request_on(now_ms)"),
+            training_request.index("start_first_rail(now_ms)"),
             "训练请求必须先拒绝非OFF，复制合法目标后才开电")
     initialize = ddr_source.split("int ddr_power_init(void)", 1)[1].split(
         "int ddr_power_set(", 1)[0]

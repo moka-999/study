@@ -5,7 +5,6 @@
 #include "board_storage_config.h"
 #include "stm32h743xx.h"
 #include <string.h>
-#define NOR_SIZE 0x02000000U
 
 static int wait_bits(volatile uint32_t *reg, uint32_t mask, uint32_t value, uint32_t ms)
 {
@@ -133,7 +132,8 @@ int boot_port_init(void)
 int boot_nor_read(void *ctx, uint32_t address, uint8_t *data, uint32_t bytes)
 {
     (void)ctx;
-    if (data == NULL || bytes == 0U || address >= NOR_SIZE || bytes > NOR_SIZE - address) return -1;
+    if (data == NULL || bytes == 0U || address >= FLASH_LAYOUT_TOTAL_SIZE || bytes > FLASH_LAYOUT_TOTAL_SIZE - address)
+        return -1;
     /* 有界分块也便于备份较大区域，不让单次FIFO事务超时。 */
     while (bytes != 0U) {
         uint32_t n = bytes < 1024U ? bytes : 1024U;
@@ -147,21 +147,18 @@ int boot_nor_read(void *ctx, uint32_t address, uint8_t *data, uint32_t bytes)
 
 static int writable_nor(uint32_t address, uint32_t bytes)
 {
-    if (bytes == 0U) return 0;
-    uint32_t end = FLASH_LAYOUT_RESERVED_FIRMWARE_BASE + FLASH_LAYOUT_RESERVED_FIRMWARE_SIZE;
-    if (address >= FLASH_LAYOUT_RESERVED_FIRMWARE_BASE && address < end) return bytes <= end - address;
-    end = FLASH_LAYOUT_FRU_SLOT_B + 4096U;
-    return address >= FLASH_LAYOUT_FRU_SLOT_A && address < end && bytes <= end - address;
+    if (flash_layout_ota_contains(address, bytes)) return 1;
+    const uint32_t end = FLASH_LAYOUT_FRU_SLOT_B + FLASH_LAYOUT_SECTOR_SIZE;
+    return bytes != 0U && address >= FLASH_LAYOUT_FRU_SLOT_A && address < end && bytes <= end - address;
 }
 
 int boot_nor_program(void *ctx, uint32_t address, const uint8_t *data, uint32_t bytes)
 {
     (void)ctx;
-    uint8_t verify[256];
+    uint8_t verify[FLASH_LAYOUT_PAGE_SIZE];
     if (data == NULL || !writable_nor(address, bytes)) return -1;
     while (bytes != 0U) {
-        uint32_t n = 256U - (address & 255U);
-        if (n > bytes) n = bytes;
+        uint32_t n = flash_layout_page_chunk(address, bytes);
         if (nor_write_enable() != 0 || nor_command(0x02U, 1, address, NULL, data, n, 0) != 0 ||
             nor_ready(20U) != 0 || boot_nor_read(NULL, address, verify, n) != 0) return -1;
         for (uint32_t i = 0; i < n; ++i) if (verify[i] != data[i]) return -1;
@@ -173,12 +170,12 @@ int boot_nor_program(void *ctx, uint32_t address, const uint8_t *data, uint32_t 
 int boot_nor_erase(void *ctx, uint32_t address)
 {
     (void)ctx;
-    if ((address & 4095U) != 0U || !writable_nor(address, 4096U)) return -1;
+    if (address % FLASH_LAYOUT_SECTOR_SIZE || !writable_nor(address, FLASH_LAYOUT_SECTOR_SIZE)) return -1;
     if (nor_write_enable() != 0 || nor_command(0x20U, 1, address, NULL, NULL, 0U, 0) != 0 ||
         nor_ready(2000U) != 0) return -1;
     /* BUSY=0不等于指令被芯片接受，必须检查整扇区确实为FF。 */
-    uint8_t verify[256];
-    for (uint32_t offset = 0U; offset < 4096U; offset += sizeof(verify)) {
+    uint8_t verify[FLASH_LAYOUT_PAGE_SIZE];
+    for (uint32_t offset = 0U; offset < FLASH_LAYOUT_SECTOR_SIZE; offset += sizeof(verify)) {
         if (boot_nor_read(NULL, address + offset, verify, sizeof(verify)) != 0) return -1;
         for (uint32_t i = 0U; i < sizeof(verify); ++i) if (verify[i] != 0xFFU) return -1;
     }
@@ -251,7 +248,7 @@ static RAM_CODE int flash_operation(uint32_t address, const uint32_t *data)
 
 static int ota_erase_internal(uint32_t off)
 {
-    if (off >= B1_OTA_MAX_BYTES || (off & 0x1FFFFU)) return -1;
+    if (off >= B1_OTA_MAX_BYTES || off % B1_INTERNAL_SECTOR_BYTES) return -1;
     IWDG1->KR = 0xAAAAU;
     return flash_operation(B1_OTA_APP_BASE + off, NULL);
 }
@@ -358,7 +355,7 @@ static int read_fru(flash_if_t *flash, uint32_t address, uint8_t *data, uint32_t
 static int write_fru(flash_if_t *flash, uint32_t address, const uint8_t *data, uint32_t size)
 {
     (void)flash;
-    static uint8_t sector[4096];
+    static uint8_t sector[FLASH_LAYOUT_SECTOR_SIZE];
     /* 记录层一次只写一个FRU扇区；先读整扇区，保留记录之外的数据。 */
     if (data == NULL || (address != FLASH_LAYOUT_FRU_SLOT_A && address != FLASH_LAYOUT_FRU_SLOT_B) ||
         size == 0U || size > sizeof(sector))
@@ -367,11 +364,12 @@ static int write_fru(flash_if_t *flash, uint32_t address, const uint8_t *data, u
     if (memcmp(sector, data, size) == 0) return 0;
     memcpy(sector, data, size);
     if (boot_nor_erase(NULL, address) != 0) return -1;
-    for (unsigned offset = 0U; offset < sizeof(sector); offset += 256U) {
+    for (unsigned offset = 0U; offset < sizeof(sector); offset += FLASH_LAYOUT_PAGE_SIZE) {
         int erased = 1;
-        for (unsigned i = 0U; i < 256U; ++i)
+        for (unsigned i = 0U; i < FLASH_LAYOUT_PAGE_SIZE; ++i)
             if (sector[offset + i] != 0xFFU) erased = 0;
-        if (!erased && boot_nor_program(NULL, address + offset, sector + offset, 256U) != 0) return -1;
+        if (!erased && boot_nor_program(NULL, address + offset, sector + offset, FLASH_LAYOUT_PAGE_SIZE) != 0)
+            return -1;
     }
     return 0;
 }

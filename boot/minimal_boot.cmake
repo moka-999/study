@@ -13,6 +13,7 @@ set(ECC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/Middlewares/Third_Party/micro-ecc)
 set(SHA_DIR ${CMAKE_CURRENT_SOURCE_DIR}/Middlewares/Third_Party/bcon-sha256)
 set(BOOT_SOURCES ${BOOT_DIR}/startup.S ${BOOT_DIR}/boot_main.c
     ${BOOT_DIR}/boot_port.c ${BOOT_DIR}/boot_fru.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Core/Src/board_mac.c
     ${CMAKE_CURRENT_SOURCE_DIR}/BSP/Flash/flash_layout.c
     ${CMAKE_CURRENT_SOURCE_DIR}/BSP/Flash/b1_ota.c ${ECC_DIR}/uECC.c ${SHA_DIR}/sha256.c)
 add_custom_command(OUTPUT ${BOOT_OUT}/boot_image.S
@@ -39,10 +40,10 @@ add_custom_command(OUTPUT ${BOOT_OUT}/boot_image.S
         ${CMAKE_CURRENT_SOURCE_DIR}/BSP/Flash/b1_ota.h ${ECC_DIR}/uECC.h ${ECC_DIR}/uECC_vli.h
         ${ECC_DIR}/types.h ${ECC_DIR}/curve-specific.inc ${ECC_DIR}/platform-specific.inc ${SHA_DIR}/sha256.h ${BOOT_DIR}/minimal_boot.ld ${BOOT_DIR}/boot_port.h
         ${BOOT_DIR}/boot_fru.h ${BOOT_DIR}/boot_vectors.h
-        ${CMAKE_CURRENT_SOURCE_DIR}/Core/Inc/board_storage_config.h
+        ${CMAKE_CURRENT_SOURCE_DIR}/Core/Inc/board_storage_config.h ${CMAKE_CURRENT_SOURCE_DIR}/Core/Inc/board_identity.h
         ${CMAKE_CURRENT_SOURCE_DIR}/BSP/Flash/flash_layout.h
         ${CMAKE_CURRENT_SOURCE_DIR}/HAL_Drv/hal_if.h
-        ${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_boot.py
+        ${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_boot.py ${CMAKE_CURRENT_SOURCE_DIR}/tools/firmware_layout.py
     COMMENT "构建精简Boot及首次FRU初始化"
     VERBATIM)
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE ${BOOT_OUT}/boot_image.S)

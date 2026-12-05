@@ -4,14 +4,22 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 INCLUDES = (
-    "App/protocol/pc", "App/protocol/rk", "App/protocol/b2", "App/diagnostics",
+    "App/protocol/pc", "App/protocol/rk", "App/protocol/b2", "App/protocol/serial_net",
+    "App/protocol/common", "App/diagnostics",
     "App/tasks/rk", "App/tasks/b2", "App/tasks/common", "App/tasks/net_handoff",
     "BSP/AD7124", "BSP/MCP4725", "BSP/PAC1934", "BSP/TPS62868", "BSP/Flash",
     "Core/Inc", "HAL_Drv",
 )
 SOURCES = (
-    "App/protocol/pc/pc_test_service.c", "App/protocol/pc/pc_power_service.c",
-    "App/protocol/pc/pc_site_control.c", "BSP/AD7124/ad7124.c", "HAL_Drv/ddr_voltage.c",
+    "App/tasks/common/monitor_snapshot.c", "App/protocol/pc/pc_test_service.c",
+    "App/protocol/pc/pc_power_service.c", "App/protocol/pc/pc_site_control.c",
+    "App/protocol/pc/test_round.c", "App/protocol/pc/test_stop.c",
+    "BSP/AD7124/ad7124.c", "BSP/TPS62868/tps62868.c", "BSP/PAC1934/pac1934.c",
+    "BSP/MCP4725/mcp4725.c", "HAL_Drv/ddr_voltage.c",
+    "App/protocol/b2/b2_protocol.c", "App/protocol/b2/b2_state_machine.c",
+    "App/protocol/rk/frame.c", "App/protocol/rk/state_machine.c", "App/protocol/rk/idd_session.c",
+    "App/protocol/pc/pc_state_machine.c", "App/protocol/common/crc.c",
+    "App/protocol/serial_net/serial_net.c", "App/protocol/serial_net/ip_guard.c",
 )
 
 

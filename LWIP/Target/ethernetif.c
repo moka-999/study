@@ -734,6 +734,14 @@ void HAL_ETH_TxFreeCallback(uint32_t * buff)
 
 /* USER CODE BEGIN 8 */
 
+void handoff_eth_accept_mac(const uint8_t mac[6])
+{
+    ETH->MACA1LR = (uint32_t)mac[0] | (uint32_t)mac[1] << 8 |
+                   (uint32_t)mac[2] << 16 | (uint32_t)mac[3] << 24;
+    ETH->MACA1HR = ETH_MACA1HR_AE | (uint32_t)mac[4] | (uint32_t)mac[5] << 8;
+    ETH->MACPFR |= ETH_MACPFR_PM;
+}
+
 /* USER CODE END 8 */
 
 /* 仅tcpip线程调用；先回收完成引用，再逐描述符确认DMA已不持有TX。 */

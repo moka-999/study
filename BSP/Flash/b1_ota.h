@@ -5,8 +5,17 @@
 #define B1_OTA_HEADER_BYTES 128U
 #define B1_OTA_APP_BASE UINT32_C(0x08020000)
 #define B1_OTA_MAX_BYTES UINT32_C(0x1E0000)
-#define B1_OTA_FACTORY_HEADER UINT32_C(0x0801FF80)
+#define B1_OTA_FACTORY_HEADER (B1_OTA_APP_BASE - B1_OTA_HEADER_BYTES)
+#define B1_APP_VECTOR_BYTES 664U
+#define B1_INTERNAL_SECTOR_BYTES 0x20000U
 #define B1_OTA_NONE 2U
+
+/* Thumb 入口需落在已提供的 App 镜像内，且容得下完整的第一个半字。 */
+static inline int b1_app_vectors_valid(uint32_t stack, uint32_t entry, uint32_t bytes)
+{
+    return stack > 0x20000000U && stack <= 0x20020000U && stack % 8U == 0U && bytes <= B1_OTA_MAX_BYTES &&
+           (entry & 1U) != 0U && entry >= B1_OTA_APP_BASE + B1_APP_VECTOR_BYTES && entry < B1_OTA_APP_BASE + bytes;
+}
 
 /* read/write/erase 返回 0 为成功。write 只编程已擦除位置，erase 对齐单个 4 KiB 扇区。
  * App 的调用者在整个事务期间持有 W25 互斥锁。Boot 没有并发写者。 */

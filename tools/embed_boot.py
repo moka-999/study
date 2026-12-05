@@ -1,15 +1,14 @@
 """把独立Boot固定在最终ELF的首扇区；不包含升级协议或外置固件包。"""
 from pathlib import Path
-import struct
 import sys
+
+from firmware_layout import APP_OFFSET, DTCM_TOP, FLASH_BASE, image_vectors
 
 def embed(source, output):
     data = source.read_bytes()
-    if not 664 <= len(data) <= 0x20000:
-        raise ValueError('Boot必须包含完整向量且不超过128KiB')
-    stack, entry = struct.unpack_from('<II', data)
-    if stack != 0x20020000 or not entry & 1 or not 0x08000298 <= (entry & ~1) < 0x08000000 + len(data):
-        raise ValueError('Boot向量或入口异常')
+    stack, entry = image_vectors(data, FLASH_BASE, APP_OFFSET)
+    if stack != DTCM_TOP:
+        raise ValueError("Boot 初始栈须位于 DTCM 顶部")
     output.write_text('/* 自动生成：只嵌入独立Boot，不修改App向量。 */\n'
                       '.section .boot_image,"ax",%progbits\n.balign 4\n'
                       f'.incbin "{source.resolve().as_posix()}"\n'

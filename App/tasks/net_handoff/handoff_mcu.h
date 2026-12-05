@@ -10,6 +10,8 @@ typedef enum { HANDOFF_COMMAND_NONE = 0, HANDOFF_COMMAND_RK, HANDOFF_COMMAND_MCU
 /* 启动期分配队列；不创建第二个UART任务。 */
 int handoff_mcu_prepare(void);
 void handoff_mcu_attach(struct netif *netif);
+/* Board Ethernet filter setup for the RK virtual MAC. */
+void handoff_eth_accept_mac(const uint8_t mac[6]);
 /* 控制台只登记命令；唯一TCP上下文负责检查门禁及网络会话切换。 */
 int handoff_mcu_console_request(handoff_command_t command);
 void handoff_mcu_tcp_poll(int connected, int listener_open);

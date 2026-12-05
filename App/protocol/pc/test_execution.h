@@ -49,6 +49,12 @@ typedef struct {
     test_output_t (*algorithm)(void *, uint16_t command, const test_algorithm_result_t *);
 } test_sink_t;
 
+static inline test_output_t test_sink_command(uint16_t command, test_status_t status, business_error_t error,
+                                              const uint32_t *index, const test_sink_t *sink)
+{
+    return sink ? sink->command(sink->context, command, status, error, index) : TEST_OUTPUT_ERROR;
+}
+
 /* 仅TCP任务调用，须先受理0106。外部已启动模式不设置电压/Boot；B1还要求真实电源ON。
  * 完整配置由正式电源编排准备，READY后才启动统计并投递算法；accepted表示
  * 请求受理，不保证算法已下发。缺少板级配置/RK适配器仍拒绝，不伪造确认。

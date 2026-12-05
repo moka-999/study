@@ -3,7 +3,16 @@
 #include "../App/tasks/rk/rk_link.c"
 
 /* Drive one worker iteration at a time, using the real RK request and result codecs. */
-QueueHandle_t rkRequestQueue = (QueueHandle_t)1, rkResponseQueue = (QueueHandle_t)2;
+#define FIXTURE_REQUEST_QUEUE ((QueueHandle_t)1)
+#define FIXTURE_RESPONSE_QUEUE ((QueueHandle_t)2)
+
+QueueHandle_t xQueueGenericCreate(UBaseType_t count, UBaseType_t size, uint8_t type)
+{
+    if (count != 8U || type != queueQUEUE_TYPE_BASE) return NULL;
+    if (size == sizeof(rk_request_t)) return FIXTURE_REQUEST_QUEUE;
+    return size == sizeof(rk_response_t) ? FIXTURE_RESPONSE_QUEUE : NULL;
+}
+
 static TickType_t now;
 static rk_request_t queued;
 static rk_response_t delivered[4];
@@ -24,11 +33,11 @@ pwr_ctrl_state_t pwr_ctrl_get_state(void)
 BaseType_t xQueueGenericSend(QueueHandle_t q, const void *item, TickType_t wait, BaseType_t pos)
 {
     EXPECT(!wait && pos == queueSEND_TO_BACK);
-    if (q == rkRequestQueue) {
+    if (q == FIXTURE_REQUEST_QUEUE) {
         EXPECT(!queued.command_id);
         queued = *(const rk_request_t *)item;
     } else {
-        EXPECT(q == rkResponseQueue);
+        EXPECT(q == FIXTURE_RESPONSE_QUEUE);
         if (queue_full) return pdFALSE;
         EXPECT(event_count < 4U);
         delivered[event_count++] = *(const rk_response_t *)item;
@@ -37,7 +46,7 @@ BaseType_t xQueueGenericSend(QueueHandle_t q, const void *item, TickType_t wait,
 }
 BaseType_t xQueueReceive(QueueHandle_t q, void *out, TickType_t wait)
 {
-    EXPECT(q == rkRequestQueue && !wait);
+    EXPECT(q == FIXTURE_REQUEST_QUEUE && !wait);
     if (!queued.command_id) return pdFALSE;
     *(rk_request_t *)out = queued;
     queued.command_id = 0;
@@ -132,6 +141,7 @@ void trace_count(trace_group_t group, trace_direction_t direction)
 
 void test_main(void)
 {
+    EXPECT(rk_link_prepare());
     /* Start near wrap so real transmissions exercise both sides of the reply window. */
     s_next_sequence = first_tx;
     EXPECT(rk_link_ready_begin(42) == 0);

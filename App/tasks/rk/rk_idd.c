@@ -3,6 +3,7 @@
 #include "idd_session.h"
 #include "monitor_task.h"
 #include "uart_router.h"
+#include "FreeRTOS.h"
 #include "semphr.h"
 #include "main.h"
 #include <string.h>

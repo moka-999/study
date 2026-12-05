@@ -1,8 +1,6 @@
 #include "state_machine.h"
 #include "frame_internal.h"
 #include "crc.h"
-#include "FreeRTOS.h"
-#include "task.h"
 #include <string.h>
 
 void tlv_sm_init(tlv_sm_t *sm)
@@ -17,17 +15,11 @@ void tlv_sm_reset(tlv_sm_t *sm)
     sm->expect = 0U;
     sm->ready_len = 0U;
 }
-static int expire_frame(tlv_sm_t *sm, uint32_t now, uint32_t timeout_ms)
+int tlv_sm_expire_at(tlv_sm_t *sm, uint32_t now, uint32_t timeout_ticks)
 {
-    if (sm->state == TLV_SM_IDLE || (uint32_t)(now - sm->last_tick) < pdMS_TO_TICKS(timeout_ms)) return 0;
+    if (!sm || sm->state == TLV_SM_IDLE || (uint32_t)(now - sm->last_tick) < timeout_ticks) return 0;
     tlv_sm_reset(sm);
     return 1;
-}
-
-int tlv_sm_check_timeout(tlv_sm_t *sm, uint32_t timeout_ms)
-{
-    if (!sm || sm->state == TLV_SM_IDLE) return 0;
-    return expire_frame(sm, xTaskGetTickCount(), timeout_ms);
 }
 
 /* 头校验失败时保留后续可能的5A前缀；头完整长度始终是5，不是剩余4字节。 */
@@ -145,7 +137,7 @@ static const rk_state_handler_t s_state_handlers[] = {
 _Static_assert(sizeof(s_state_handlers) / sizeof(s_state_handlers[0]) == TLV_SM_COUNT,
                "RK状态分发表必须覆盖全部接收状态");
 
-int tlv_sm_feed(tlv_sm_t *sm, uint8_t byte)
+int tlv_sm_feed_at(tlv_sm_t *sm, uint8_t byte, uint32_t now, uint32_t timeout_ticks)
 {
     if (sm == NULL) return -1;
 
@@ -154,8 +146,7 @@ int tlv_sm_feed(tlv_sm_t *sm, uint8_t byte)
         tlv_sm_reset(sm);
         return -1;
     }
-    uint32_t now = xTaskGetTickCount();
-    (void)expire_frame(sm, now, RK_BYTE_TIMEOUT_MS);
+    (void)tlv_sm_expire_at(sm, now, timeout_ticks);
     sm->ready_len = 0U;
     sm->last_tick = now;
     if (sm->pos >= TLV_FRAME_MAX) tlv_sm_reset(sm);

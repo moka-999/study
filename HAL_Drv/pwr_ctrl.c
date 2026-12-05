@@ -117,37 +117,35 @@ void pwr_ctrl_init(const pwr_ctrl_config_t *config)
         (void)pwr_ctrl_configure(config);
 }
 
-pwr_ctrl_result_t pwr_ctrl_request_on(uint32_t now_ms)
+/* Normal power-on is idempotent at ON. Changing training targets requires OFF. */
+static pwr_ctrl_result_t can_start(void)
 {
-    if (!s_configured)
-        return PWR_CTRL_ERR_NOT_CONFIGURED;
-    if (s_state == PWR_CTRL_STATE_FAULT)
-        return PWR_CTRL_ERR_FAULT;
-    if (s_state == PWR_CTRL_STATE_ON)
-        return PWR_CTRL_OK;
-    if (s_state != PWR_CTRL_STATE_OFF)
-        return PWR_CTRL_ERR_BUSY;
+    if (!s_configured) return PWR_CTRL_ERR_NOT_CONFIGURED;
+    if (s_state == PWR_CTRL_STATE_FAULT) return PWR_CTRL_ERR_FAULT;
+    return s_state == PWR_CTRL_STATE_OFF ? PWR_CTRL_OK : PWR_CTRL_ERR_BUSY;
+}
 
+static pwr_ctrl_result_t start_first_rail(uint32_t now_ms)
+{
     write_enable(first_system_rail(), GPIO_PIN_SET);
     enter_state(PWR_CTRL_STATE_WAIT_FIRST_RAIL, now_ms);
     return PWR_CTRL_OK;
 }
 
+pwr_ctrl_result_t pwr_ctrl_request_on(uint32_t now_ms)
+{
+    if (s_configured && s_state == PWR_CTRL_STATE_ON) return PWR_CTRL_OK;
+    pwr_ctrl_result_t result = can_start();
+    return result == PWR_CTRL_OK ? start_first_rail(now_ms) : result;
+}
+
 pwr_ctrl_result_t pwr_ctrl_request_training_on(
     ddr_memory_type_t type, const uint16_t mv[DDR_RAIL_COUNT], uint32_t now_ms)
 {
-    if (!s_configured) return PWR_CTRL_ERR_NOT_CONFIGURED;
-    if (s_state == PWR_CTRL_STATE_FAULT) return PWR_CTRL_ERR_FAULT;
-    if (s_state != PWR_CTRL_STATE_OFF) return PWR_CTRL_ERR_BUSY;
-
-    /*
-     * 先完整校验/复制训练目标，再开第一轨。ON时即使目标相同也不走此入口，
-     * 更不能用新目标覆盖运行中的电压；电源变化的冷重启编排由业务层负责。
-     */
-    if (ddr_power_configure_training(type, mv) != IF_OK) {
-        return PWR_CTRL_ERR_PARAM;
-    }
-    return pwr_ctrl_request_on(now_ms);
+    pwr_ctrl_result_t result = can_start();
+    if (result != PWR_CTRL_OK) return result;
+    if (ddr_power_configure_training(type, mv) != IF_OK) return PWR_CTRL_ERR_PARAM;
+    return start_first_rail(now_ms);
 }
 
 pwr_ctrl_result_t pwr_ctrl_request_off(uint32_t now_ms)
