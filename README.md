@@ -42,7 +42,9 @@ python -m pip install cryptography
 .\tools\dev.ps1 check
 ```
 
-`check` 先构建 Boot＋App，再校验 ELF、合并 BIN 和 OTA 签名，运行 Python 合同检查、主机 C 测试和 QEMU 业务用例。必跑项失败会中止并返回非零。只需编译时运行 `.\tools\dev.ps1 build`。资源对照、协议字段和覆盖范围见[第一批验收记录](docs/acceptance_batch1.md)。
+`check` 先构建 Boot＋App，再校验 ELF、合并 BIN 和 OTA 签名，运行 18 组离线检查。必跑项失败会中止并返回非零。只需编译时运行 `.\tools\dev.ps1 build`。查看[完整重构验收记录](docs/acceptance_refactor.md)、[测试状态转换表](docs/test_execution_states.md)和[第一批资源与协议基线](docs/acceptance_batch1.md)。
+
+提交前可运行 `python -m pip install clang-format==18.1.8`，然后执行 `python tools/check_c_format.py 8d76af6` 检查本分支改动的第一方 C/H 行。审查后续更改时将基准提交换为对应的合并基点。CI 分别运行格式检查和固件验收。
 
 产物为`build/standalone/Debug/b1.elf`、`b1.bin`、`b1.manifest.json`及76字节`b1.version.bin`；可选Release。build/check不操作设备，flash才连接并复位MCU。
 

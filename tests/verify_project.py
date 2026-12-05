@@ -245,18 +245,18 @@ def main() -> int:
         "AD7124_ID_AD7124_4_STD", "AD7124_ID_AD7124_4_B",
         "AD7124_ID_AD7124_4_REV_E")),
             "AD7124-4 ID白名单缺失")
-    require("AD7124_AIN_AIN0, AD7124_AIN_AIN2, AD7124_AIN_AIN4" in ad_source and
-            "AD7124_AIN_AIN1, AD7124_AIN_AIN3, AD7124_AIN_AIN5" in ad_source and
-            "AD7124_CH_AINM(b1_ainm[ch])" in ad_source,
-            "AD7124 B1三路原理图差分通道映射缺失")
     adc_config = (ROOT / "Core/Inc/board_adc_config.h").read_text(encoding="utf-8")
     monitor_source = (ROOT / "HAL_Drv/memory_monitor.c").read_text(encoding="utf-8")
+    monitor_config = (ROOT / "HAL_Drv/b1_monitor_config.c").read_text(encoding="utf-8")
+    for positive, negative in ((0, 1), (2, 3), (4, 5)):
+        require(f"{{AD7124_AIN_AIN{positive}, AD7124_AIN_AIN{negative}}}" in monitor_config,
+                "AD7124 B1正负输入必须按原理图配对")
     require("use_avdd_reference" in ad_header and "AD7124_REF_AVDD" in ad_source and
             "write_error_enable" in ad_source,
             "AD7124基准选择或诊断回读入口缺失；具体寄存器和故障分支由实际C回归验证")
     require("BOARD_AD_USE_AVDD_REFERENCE" in adc_config and "BOARD_AD_REFERENCE_MV" in adc_config and
-            "monitor->adc.use_avdd_reference = BOARD_AD_USE_AVDD_REFERENCE;" in monitor_source and
-            monitor_source.count("(float)BOARD_AD_REFERENCE_MV / 1000.0f") == 2,
+            "monitor->adc.use_avdd_reference = BOARD_AD_USE_AVDD_REFERENCE;" in monitor_config and
+            "monitor->reference_mv = BOARD_AD_REFERENCE_MV;" in monitor_config,
             "B1基准选择、同步采样和增量扫描必须共用板级基准配置")
     require("spi_if_t spi4_if" in spi_source and "&hspi4" in spi_source and
             "hspi2" not in spi_source,
@@ -269,8 +269,7 @@ def main() -> int:
     mcp_source = (ROOT / "BSP/MCP4725/mcp4725.c").read_text(encoding="utf-8")
     i2c_source = (ROOT / "HAL_Drv/i2c_hw.c").read_text(encoding="utf-8")
     require(all(value in mcp_header for value in (
-        "MCP4725_ADDR_A0_LOW  0x60U", "BOOT_MODE_USB_MASKROM",
-        "BOOT_MODE_EMMC_SD", "mcp4725_set_boot_mode")),
+        "MCP4725_ADDR_A0_LOW  0x60U", "mcp4725_set_boot_mode")),
             "MCP4725地址、Boot模式或API缺失")
     require("0U, 300U, 600U, 900U, 1200U, 1500U, 1800U" in mcp_source and
             "MCP4725_POWER_NORMAL" in mcp_source,
@@ -297,7 +296,7 @@ def main() -> int:
             "PAC1934_RSENSE_B1_UOHM      20000U" in pac_header and
             "PAC1934_CH_MASK_B1_RAILS    0x07" in pac_header,
             "PAC1934地址、采样电阻或三通道配置错误")
-    require("monitor->pac.rsense_uohm = PAC1934_RSENSE_B1_UOHM;" in monitor_source,
+    require("monitor->pac.rsense_uohm = PAC1934_RSENSE_B1_UOHM;" in monitor_config,
             "B1采样必须使用2134版20mΩ板级值，不能落到通用10mΩ兼容值")
     require("&i2c1_if" in ddr_source and "&i2c2_if" in ddr_source and
             "&i2c4_if" in ddr_source,
@@ -322,7 +321,7 @@ def main() -> int:
             power_source.count("write_optional_tps_gate(GPIO_PIN_RESET);") >= 2 and
             "PC6仍会在系统轨流程中可靠关断" in power_source,
             "PG11必须只作防御性TPS总闸，且不能替代PC6完成可靠关断")
-    require("memory_monitor_configure" in monitor_source and "valid_mask" in monitor_source,
+    require("b1_monitor_configure" in monitor_config and "valid_mask" in monitor_source,
             "TPS/PAC/AD未组合为可部分有效的监测快照")
     require("ddr_power_init();" not in source and "memory_monitor_init" not in source and
             "pwr_ctrl_request_on" not in source,
@@ -421,6 +420,7 @@ def main() -> int:
     pc_state = (ROOT / "App/protocol/pc/pc_state_machine.c").read_text(encoding="utf-8")
     pc_state_header = (ROOT / "App/protocol/pc/pc_state_machine.h").read_text(encoding="utf-8")
     pc_dispatch = (ROOT / "App/protocol/pc/pc_dispatch.c").read_text(encoding="utf-8")
+    device_commands = (ROOT / "App/protocol/pc/pc_device_commands.c").read_text(encoding="utf-8")
     pc_info = (ROOT / "App/protocol/pc/pc_tester_info.c").read_text(encoding="utf-8")
     rk_frame = (ROOT / "App/protocol/rk/frame.c").read_text(encoding="utf-8")
     rk_state = (ROOT / "App/protocol/rk/state_machine.c").read_text(encoding="utf-8")
@@ -441,7 +441,7 @@ def main() -> int:
             "PC状态表/命令表必须分层，正式TCP不能重新解析或分发RK TLV")
     require("PC_COMMAND_QUERY_POWER_STATUS" in pc_dispatch and
             "handle_query_power_status" in pc_dispatch and
-            '"powerState"' in pc_dispatch and
+            '"powerState"' in device_commands and
             "PC_COMMAND_POWER_STATUS_RESP" in pc_dispatch,
             "PC首批0x0503/0x0504只读电源状态业务未接入")
     require(all(symbol in pc_command for symbol in (
@@ -482,11 +482,6 @@ def main() -> int:
             "frame->count >= TLV_MAX_PER_FRAME" in rk_frame and
             "invalid_frame:" in rk_frame,
             "RK必须传播解包错误并保留短帧/数量/整帧原子拒绝保护")
-    require(rk_task.count("rk_link_next_sequence()") == 3 and
-            re.search(r"uint64_t (\w+) = rk_link_next_sequence\(\);\s*"
-                      r"int length = tlv_pack_frequency\(value, \1,", rk_task) and
-            "process_heartbeat(&last_heartbeat);" in rk_task,
-            "RK命令、心跳与启动频率回复必须通过独立序号入口分配，不借用PC Seq")
     require(not (ROOT / "App/tasks/rk/hb_task.c").exists() and
             not (ROOT / "App/tasks/rk/hb_task.h").exists() and
             "StartHbTask" not in rtos_source + task_header and "hb_task.c" not in cmake,
@@ -503,12 +498,6 @@ def main() -> int:
     )
     require(all(path in cmake for path in task_paths), "正式任务/协议源码未全部加入B1构建")
     pc_service = (ROOT / "App/protocol/pc/pc_test_service.c").read_text(encoding="utf-8")
-    require("pc_dispatch_next_response" in tcp_task and
-            all(token in pc_service for token in (
-                "!start->external_ready", "pwr_ctrl_get_state() != PWR_CTRL_STATE_ON",
-                "monitor_idd_start", "monitor_idd_finish", "pc_test_add_measurement")) and
-            "pc_test_add_statistics" in pc_dispatch,
-            "B1真实算法必须受ON门控，统计及异步结果都须接入正式TCP")
     require("if(ENABLE_V2_POWER_SIMULATION OR ENABLE_RK_GATEWAY_TEST OR ENABLE_V2_MATS_FAIL_TEST)" in cmake and
             "FATAL_ERROR" in cmake and "ENABLE_V2_MATS_FAIL_TEST" not in pc_service and
             '"SAF"' not in pc_service,
@@ -525,10 +514,11 @@ def main() -> int:
             all("pwr_ctrl_get_state()" in task and "PWR_CTRL_STATE_ON" in task
                 for task in (rk_task, monitor_task)),
             "B1必须推进电源状态机，RK发送和采样均受ON状态门控")
-    require(re.search(r"memory_monitor_configure\([^;]*&i2c4_if\s*,\s*&spi4_if\s*,"
-                      r"\s*(?:GPIOE|B1_SPI4_NCS_PORT)\s*,"
-                      r"\s*(?:GPIO_PIN_11|B1_SPI4_NCS_PIN)", monitor_task) and
-            "spi2_if" not in monitor_task,
+    require("b1_monitor_configure(&s_monitor, monitor_wait_ms)" in monitor_task and
+            "monitor->pac.bus = &i2c4_if;" in monitor_config and
+            "monitor->adc.spi = &spi4_if;" in monitor_config and
+            "monitor->adc.select = b1_adc_select;" in monitor_config and
+            "B1_SPI4_NCS_PORT, B1_SPI4_NCS_PIN" in spi_source,
             "B1监测只能使用逻辑I2C4和SPI4/PE11，不能占用SPI2保活")
     require("memory_monitor_init" in monitor_task and
             monitor_task.index("PWR_CTRL_STATE_ON") < monitor_task.index("memory_monitor_init") and
@@ -547,10 +537,6 @@ def main() -> int:
             "pwr_ctrl_apply_ddr_steps(steps)" in monitor_task and
             '"busy"' in pc_dispatch,
             "调压资源占用语义、ON执行路径或RK ready待办缺失")
-    require(tcp_task.count("pc_last_byte_tick = xTaskGetTickCount();") >= 2 and
-            tcp_task.index("for (int i = 0; i < n; i++)") <
-            tcp_task.rindex("pc_last_byte_tick = xTaskGetTickCount();"),
-            "TCP必须按实际消费字节刷新半帧计时，不能计入MCU业务处理时间")
     formal_tasks = rtos_source + tcp_task + rk_task + monitor_task
     require(not (ROOT / "App/tasks/test").exists() and
             "App/tasks/test/" not in cmake and

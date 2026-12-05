@@ -11,6 +11,7 @@
 #include "rk_link.h"
 #include "app_tasks.h"
 #include "monitor_task.h"
+#include "config_save.h"
 #include "pwr_ctrl.h"
 #include "lwipopts.h"
 #include "task_watchdog.h"
@@ -92,6 +93,7 @@ void MX_FREERTOS_Init(void)
 {
     /* cJSON全局分配器必须在任何任务创建前切换到AXI SRAM中的FreeRTOS堆。 */
     pc_json_configure_allocator(pvPortMalloc, vPortFree);
+    config_save_prepare();
     if (flash_transaction_prepare() != 0) Error_Handler();
 #if BOARD_IWDG_ENABLE || defined(B1_MAINTENANCE)
     task_watchdog_prepare(TASK_WATCHDOG_ALL);

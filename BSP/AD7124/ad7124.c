@@ -28,34 +28,18 @@
 
 static int calibrate_channel(ad7124_t *d, uint8_t ch, uint32_t polls);
 
-/* 回调必须保证实际等待不少于ms；不能直接使用可能提前返回的osDelay(ms)。 */
-static void _wait_ms(ad7124_t *d, uint32_t ms)
-{
-    if (d->wait_ms) d->wait_ms(ms);
-    else            HAL_Delay(ms);
-}
-
-/* ── CS 控制 ── */
-static void _cs_low(ad7124_t *d)
-{ HAL_GPIO_WritePin(d->cs_port, d->cs_pin, GPIO_PIN_RESET); }
-
-static void _cs_high(ad7124_t *d)
-{ HAL_GPIO_WritePin(d->cs_port, d->cs_pin, GPIO_PIN_SET); }
-
 /* ── SPI 读寄存器 ── */
 int ad7124_read_reg(ad7124_t *d, uint8_t reg, uint8_t *buf, uint8_t len)
 {
     uint8_t tx[5] = { 0x40 | (reg & 0x3F), 0, 0, 0, 0 };  /* 命令及读数据用的占位字节。 */
     uint8_t rx[5] = {0};
-    if (!d || !buf || !d->cs_port || !d->spi || !d->spi->transfer ||
-        len == 0U || len > 4U)
-        return IF_ERR;
+    if (!d || !buf || !d->select || !d->wait_ms || !d->spi || !d->spi->transfer || len == 0U || len > 4U) return IF_ERR;
 
-    _cs_low(d);
+    d->select(1);
     int r = d->spi->transfer(d->spi, tx, rx, 1 + len);
-    _cs_high(d);
+    d->select(0);
     /* 事务间隔覆盖全/中/低功耗的t12，不能把CS脉冲间隔当作零。 */
-    _wait_ms(d, 1U);
+    d->wait_ms(1U);
     if (r != IF_OK) return IF_ERR;
     memcpy(buf, rx + 1, len);  /* 命令阶段收到的rx[0]不是寄存器数据，跳过。 */
     return IF_OK;
@@ -65,16 +49,14 @@ int ad7124_read_reg(ad7124_t *d, uint8_t reg, uint8_t *buf, uint8_t len)
 int ad7124_write_reg(ad7124_t *d, uint8_t reg, uint8_t *buf, uint8_t len)
 {
     uint8_t tx[5] = { reg & 0x3F, 0, 0, 0, 0 };
-    if (!d || !buf || !d->cs_port || !d->spi || !d->spi->send ||
-        len == 0U || len > 4U)
-        return IF_ERR;
+    if (!d || !buf || !d->select || !d->wait_ms || !d->spi || !d->spi->send || len == 0U || len > 4U) return IF_ERR;
     memcpy(tx + 1, buf, len);
 
-    _cs_low(d);
+    d->select(1);
     int r = d->spi->send(d->spi, tx, 1 + len);
-    _cs_high(d);
+    d->select(0);
     /* 事务间隔覆盖全/中/低功耗的t12，不能把CS脉冲间隔当作零。 */
-    _wait_ms(d, 1U);
+    d->wait_ms(1U);
     return r;
 }
 
@@ -197,14 +179,13 @@ static int write_error_enable(ad7124_t *d, uint32_t mask)
 int ad7124_reset(ad7124_t *d)
 {
     uint8_t tx[8] = { 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF };
-    if (!d || !d->cs_port || !d->spi || !d->spi->send ||
-        !d->spi->transfer) return IF_ERR;
+    if (!d || !d->select || !d->wait_ms || !d->spi || !d->spi->send || !d->spi->transfer) return IF_ERR;
     d->adc_mode = AD7124_MODE_UNKNOWN;
     d->num_ch = 0U;
-    _cs_low(d);
+    d->select(1);
     int result = d->spi->send(d->spi, tx, sizeof(tx));
-    _cs_high(d);
-    _wait_ms(d, 1U);
+    d->select(0);
+    d->wait_ms(1U);
     if (result != IF_OK) return result;
 
     /* POR结束后再留4ms内部配置余量；读失败或POR不退出都不能继续写配置。 */
@@ -212,7 +193,7 @@ int ad7124_reset(ad7124_t *d)
         uint8_t status;
         if (_rd8(d, AD7124_REG_STATUS, &status) != IF_OK) return IF_ERR;
         if ((status & AD7124_STATUS_POR_FLAG) == 0U) {
-            _wait_ms(d, 4U);
+            d->wait_ms(4U);
             d->adc_mode = AD7124_MODE_CONT; /* ADC_CTRL复位值0，属于连续模式。 */
             return IF_OK;
         }
@@ -325,15 +306,12 @@ int ad7124_config_setup(ad7124_t *d, uint8_t setup,
 
 static int initialize_device(ad7124_t *d)
 {
-    /* 正负端一一按B1原理图配对，不用内部AVSS代替板上AGND回路。 */
-    static const uint8_t b1_ainp[3] = {
-        AD7124_AIN_AIN0, AD7124_AIN_AIN2, AD7124_AIN_AIN4
-    };
-    static const uint8_t b1_ainm[3] = {
-        AD7124_AIN_AIN1, AD7124_AIN_AIN3, AD7124_AIN_AIN5
-    };
-
-    if (!d || !d->spi || d->grounded_ainm > 1U || d->use_avdd_reference > 1U) return IF_ERR;
+    if (!d || !d->spi || !d->spi->send || !d->spi->transfer || !d->select || !d->wait_ms || !d->inputs ||
+        d->grounded_ainm > 1U || d->use_avdd_reference > 1U)
+        return IF_ERR;
+    for (unsigned ch = 0; ch < AD7124_SCAN_CHANNELS; ++ch) {
+        if (d->inputs[ch].positive > 31U || d->inputs[ch].negative > 31U) return IF_ERR;
+    }
     uint8_t reference = d->use_avdd_reference ? AD7124_REF_AVDD : AD7124_REF_INT;
     d->init_stage = AD7124_INIT_RESET;
     if (ad7124_reset(d) != IF_OK) return IF_ERR;
@@ -351,13 +329,12 @@ static int initialize_device(ad7124_t *d)
         return IF_ERR;
     d->adc_mode = AD7124_MODE_UNKNOWN;
     d->init_stage = AD7124_INIT_CONFIG;
-    for (int ch = 0; ch < 3; ch++) {
+    for (unsigned ch = 0; ch < AD7124_SCAN_CHANNELS; ch++) {
         d->init_channel = (uint8_t)ch;
         /* CHx_MAP：使能原理图对应的AIN正/负端，setup=ch。 */
         if (_wr16(d, AD7124_REG_CH0 + ch,
-                  AD7124_CH_ENABLE | AD7124_CH_AINP(b1_ainp[ch]) |
-                  AD7124_CH_AINM(b1_ainm[ch]) |
-                  AD7124_CH_SETUP(ch)) != IF_OK)
+                  AD7124_CH_ENABLE | AD7124_CH_AINP(d->inputs[ch].positive) | AD7124_CH_AINM(d->inputs[ch].negative) |
+                      AD7124_CH_SETUP(ch)) != IF_OK)
             return IF_ERR;
 
         /* 增益1、负端接AGND；校零时正端内部短接负端，双端均关闭缓冲，
@@ -374,7 +351,7 @@ static int initialize_device(ad7124_t *d)
     }
 
     /* ── 禁用未用通道 (仅保留 CH0-2; AIN1/3/5=AGND, 6/7=NC 原理图) ── */
-    for (int ch = 3; ch < (int)AD7124_CHANNEL_COUNT; ch++) {
+    for (unsigned ch = AD7124_SCAN_CHANNELS; ch < AD7124_CHANNEL_COUNT; ch++) {
         if (_wr16(d, AD7124_REG_CH0 + ch, 0) != IF_OK) return IF_ERR;
     }
 
@@ -391,7 +368,7 @@ static int initialize_device(ad7124_t *d)
     uint32_t startup_error;
     if (ad7124_read_error(d, &startup_error) != IF_OK) return IF_ERR;
     d->init_stage = AD7124_INIT_CALIBRATION;
-    for (uint8_t ch = 0U; ch < 3U; ++ch) {
+    for (uint8_t ch = 0U; ch < AD7124_SCAN_CHANNELS; ++ch) {
         d->init_channel = ch;
         int result = calibrate_channel(d, ch, AD7124_INIT_CAL_POLLS);
         if (result != IF_OK) {
@@ -406,7 +383,7 @@ static int initialize_device(ad7124_t *d)
         d->adc_mode = AD7124_MODE_UNKNOWN;
         return IF_ERR;
     }
-    d->num_ch = 3U;
+    d->num_ch = AD7124_SCAN_CHANNELS;
     d->init_stage = AD7124_INIT_READY;
     return IF_OK;
 }
@@ -439,8 +416,8 @@ static int calibrate_channel(ad7124_t *d, uint8_t ch, uint32_t polls)
     int result, restore_failed = 0;
     uint8_t calibration_started = 0U;
     uint8_t diagnostics_changed = 0U;
-    if (!d || !d->cs_port || !d->spi || !d->spi->send || !d->spi->transfer ||
-        ch >= AD7124_CHANNEL_COUNT) return IF_ERR;
+    if (!d || !d->select || !d->wait_ms || !d->spi || !d->spi->send || !d->spi->transfer || ch >= AD7124_CHANNEL_COUNT)
+        return IF_ERR;
     memset(&d->cal_snapshot, 0, sizeof(d->cal_snapshot));
 
     /* 所有备份都读完才开始改动；不接管正在校准/掉电/连续读的设备。 */

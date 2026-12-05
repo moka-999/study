@@ -6,6 +6,8 @@
  * 快照留给新PC–MCU JSON业务层读取，不再向旧TLV TCP队列发文本。
  */
 #include "monitor_task.h"
+#include "monitor_diagnostics.h"
+#include "b1_monitor_config.h"
 #include "monitor_voltage_cal.h"
 #include "device_wait.h"
 #include "task_watchdog.h"
@@ -375,8 +377,7 @@ void StartMonitorTask(void *argument)
     (void)argument;
 
     /* B1：PAC使用PH4/PH5软件I2C；AD使用SPI4/PE11，不占B2保活SPI2。 */
-    memory_monitor_configure(&s_monitor, &i2c4_if, &spi4_if,
-                             B1_SPI4_NCS_PORT, B1_SPI4_NCS_PIN, monitor_wait_ms);
+    b1_monitor_configure(&s_monitor, monitor_wait_ms);
     monitor_cal_load();
     vTaskDelay(pdMS_TO_TICKS(1000U));
 

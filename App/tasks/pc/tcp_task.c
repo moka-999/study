@@ -26,6 +26,8 @@
 #include "b1_maintenance.h"
 #endif
 #include "pc_dispatch.h"
+#include "pc_result_delivery.h"
+#include "pc_session.h"
 #include "pc_trace.h"
 #include "pc_state_machine.h"
 #include "task_watchdog.h"
@@ -64,7 +66,7 @@ static int pc_enable_keepalive(int fd)
 static const char *pc_check_result_ack(int fd, pc_result_ack_t *ack, int just_queued)
 {
     if (!just_queued && !ack->waiting) return NULL;
-    if (!pc_dispatch_result_pending()) {
+    if (!pc_result_pending()) {
         ack->waiting = 0;
         return NULL;
     }
@@ -81,7 +83,7 @@ static const char *pc_check_result_ack(int fd, pc_result_ack_t *ack, int just_qu
     /* TCP 窗口远小于 2^31，按 32 位差值可跨序号回绕比较累计 ACK。 */
     if ((int32_t)(progress.acknowledged - ack->end_sequence) >= 0) {
         ack->waiting = 0;
-        pc_dispatch_result_acked();
+        pc_result_acked();
     } else if (just_queued || progress.acknowledged != ack->last_ack) {
         ack->last_ack = progress.acknowledged;
         ack->last_progress = now;
@@ -161,6 +163,96 @@ static int handoff_open_listener(void)
     b1_maintenance_business_ready();
 #endif
     return listenfd;
+}
+
+/* Framing, MCU Seq and cumulative ACK belong to one accepted socket. */
+typedef struct {
+    pc_sm_t stream;
+    uint32_t next_sequence;
+    TickType_t last_byte;
+    pc_result_ack_t ack;
+    pc_dispatch_response_t reply;
+} pc_client_t;
+
+static const char *send_reply(int fd, pc_client_t *client, int ready)
+{
+    if (ready < 0) return "dispatchError";
+    if (!ready) return NULL;
+    if (pc_send_all(fd, &client->reply, client->next_sequence) != 0) return "sendFailed";
+    ++client->next_sequence;
+    if (client->reply.command_id == PC_COMMAND_TEST_RESULT_REPORT || client->reply.command_id == PC_COMMAND_PARA_RESULT)
+        return pc_check_result_ack(fd, &client->ack, 1);
+    return NULL;
+}
+
+static const char *receive_requests(int fd, pc_client_t *client, const uint8_t *data, size_t length)
+{
+    for (size_t i = 0; i < length; ++i) {
+        pc_sm_feed_result_t state = pc_sm_feed(&client->stream, data[i]);
+        if (state == PC_SM_FEED_ERROR) return "protocolError";
+        if (state != PC_SM_FEED_FRAME_READY) continue;
+
+        pc_protocol_frame_t frame;
+        if (pc_sm_get_frame(&client->stream, &frame) != 0) return "protocolError";
+        pc_trace_rx(&frame);
+        int ready = pc_dispatch_handle(&frame, client->next_sequence, &client->reply);
+        const char *reason = send_reply(fd, client, ready);
+        if (reason) return reason;
+        TCP_DIAG(5, frame.command_id);
+        pc_sm_reset(&client->stream);
+    }
+    /* A preceding synchronous command may take longer than the half-frame timeout.
+     * Start the idle interval after consuming the trailing bytes in this recv. */
+    client->last_byte = xTaskGetTickCount();
+    return NULL;
+}
+
+static const char *serve_client(int fd)
+{
+    const struct timeval rxto = {0, 20000}, txto = {1, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rxto, sizeof(rxto));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &txto, sizeof(txto));
+    pc_client_t client;
+    pc_sm_init(&client.stream);
+    client.next_sequence = PC_MCU_TX_SEQUENCE_FIRST;
+    client.ack = (pc_result_ack_t){0};
+    client.last_byte = xTaskGetTickCount();
+    uint8_t rx[RX_BUF_SIZE];
+    for (;;) {
+        task_watchdog_progress(TASK_WATCHDOG_TCP);
+        pc_dispatch_poll();
+        b2_service_poll(1);
+        handoff_mcu_tcp_poll(1, 0);
+        int ready = pc_dispatch_next_response(client.next_sequence, &client.reply);
+        const char *reason = send_reply(fd, &client, ready);
+        if (reason) return reason;
+
+        int n = recv(fd, rx, sizeof(rx), 0);
+        int error = n < 0 ? errno : 0;
+        /* Apply ACK before a new command carried in the same TCP segment. */
+        reason = pc_check_result_ack(fd, &client.ack, 0);
+        if (n < 0 && error != EWOULDBLOCK && error != EAGAIN) {
+            pc_trace_rx_error(error);
+            TCP_DIAG(4, 0xBEEF00E6);
+            return "recvFailed";
+        }
+        if (reason) return reason;
+        if (n == 0) {
+            TCP_DIAG(4, 0xBEEF00E5);
+            return "peerClosed";
+        }
+        if (n > 0) {
+            reason = receive_requests(fd, &client, rx, (size_t)n);
+            if (reason) {
+                TCP_DIAG(4, 0xBEEF00E7);
+                return reason;
+            }
+        }
+        if (pc_sm_is_receiving(&client.stream) && xTaskGetTickCount() - client.last_byte > pdMS_TO_TICKS(500U)) {
+            TCP_DIAG(4, 0xBEEF00E8);
+            return "partialTimeout";
+        }
+    }
 }
 
 void StartTcpServerTask(void *argument)
@@ -249,159 +341,7 @@ void StartTcpServerTask(void *argument)
             close(connfd);
             continue;
         }
-        const char *close_reason = "protocolError";
-
-        /*
-         * recv每20ms返回一次EWOULDBLOCK/EAGAIN，使任务有机会推进B2状态及下面的
-         * 500ms半帧超时检查；这不是PC心跳周期，也不会主动断开空闲连接。
-         */
-        struct timeval rxto;
-        rxto.tv_sec  = 0;
-        rxto.tv_usec = 20000;
-        setsockopt(connfd, SOL_SOCKET, SO_RCVTIMEO, &rxto, sizeof(rxto));
-        struct timeval txto = {1, 0};
-        setsockopt(connfd, SOL_SOCKET, SO_SNDTIMEO, &txto, sizeof(txto));
-
-        /*
-         * 每个TCP连接使用独立PC协议状态，断线后不继承半帧。rx只承接一次
-         * recv的临时数据；pc_sm内部缓冲才保存跨多次recv仍未收齐的PDU。
-         */
-        pc_sm_t pc_sm;
-        pc_sm_init(&pc_sm);
-        /*
-         * 每条连接独立从1开始；只有完整PDU成功交给TCP后才推进。u32在
-         * UINT32_MAX后按无符号规则回绕到0，接收端不得把0当成无效值。
-         */
-        uint32_t mcu_tx_sequence = PC_MCU_TX_SEQUENCE_FIRST;
-        pc_result_ack_t result_ack = {0};
-        TickType_t pc_last_byte_tick = xTaskGetTickCount();
-        uint8_t rx[RX_BUF_SIZE];
-
-        /* 阶段4：服务当前连接，任何致命协议错误都跳出并关闭connfd。 */
-        for (;;) {
-            task_watchdog_progress(TASK_WATCHDOG_TCP);
-            pc_dispatch_poll();
-            b2_service_poll(1);
-            handoff_mcu_tcp_poll(1, 0);
-            /* 领取真实RK异步结果，业务层已完成JSON组包；本任务只传输及推进Seq。 */
-            pc_dispatch_response_t async_response;
-            int ready = pc_dispatch_next_response(mcu_tx_sequence, &async_response);
-            if (ready < 0) {
-                close_reason = "dispatchError";
-                break;
-            }
-            if (ready > 0) {
-                if (pc_send_all(connfd, &async_response, mcu_tx_sequence) != 0) {
-                    close_reason = "sendFailed";
-                    break;
-                }
-                if (async_response.command_id == PC_COMMAND_TEST_RESULT_REPORT ||
-                    async_response.command_id == PC_COMMAND_PARA_RESULT) {
-                    const char *reason = pc_check_result_ack(connfd, &result_ack, 1);
-                    if (reason != NULL) {
-                        close_reason = reason;
-                        break;
-                    }
-                }
-                ++mcu_tx_sequence;
-            }
-            int n = recv(connfd, rx, sizeof(rx), 0);
-            int rx_error = n < 0 ? errno : 0;
-            /* PC 可在同一 TCP 段确认结果并下发下一项；先释放结果缓存再处理命令。 */
-            const char *ack_error = pc_check_result_ack(connfd, &result_ack, 0);
-            if (ack_error != NULL && (n >= 0 || rx_error == EWOULDBLOCK || rx_error == EAGAIN)) {
-                close_reason = ack_error;
-                break;
-            }
-
-            if (n > 0) {
-                int close_for_protocol_error = 0;
-                pc_last_byte_tick = xTaskGetTickCount();
-                /*
-                 * 逐字节喂流解析器是为了处理任意TCP切分。完成一帧并reset后，
-                 * 循环会继续消费rx剩余字节，所以一次recv中的多个粘包不会丢失。
-                 */
-                for (int i = 0; i < n; i++) {
-                    /*
-                     * 本字节已经由recv交付，长业务处理后的MCU耗时不能冒充
-                     * PC半帧停顿。每次实际消费字节都刷新计时，尤其覆盖同一
-                     * recv内“完整控制帧+下一帧前缀”的粘包场景。
-                     */
-                    pc_last_byte_tick = xTaskGetTickCount();
-                    pc_sm_feed_result_t result = pc_sm_feed(&pc_sm, rx[i]);
-                    if (result == PC_SM_FEED_ERROR) {
-                        close_for_protocol_error = 1;
-                        break;
-                    }
-                    if (result == PC_SM_FEED_FRAME_READY) {
-                        pc_protocol_frame_t frame;
-                        pc_dispatch_response_t response;
-                        pc_dispatch_result_t dispatch_result;
-                        /*
-                         * 状态机只负责组帧；JSON语法、命令方向、业务字段以及
-                         * 本地同步响应统一交给dispatch，TCP任务不再理解这些细节。
-                         */
-                        if (pc_sm_get_frame(&pc_sm, &frame) != 0) {
-                            close_for_protocol_error = 1;
-                            break;
-                        }
-
-                        pc_trace_rx(&frame);
-                        dispatch_result = pc_dispatch_handle(&frame,
-                                                             mcu_tx_sequence,
-                                                             &response);
-                        if (dispatch_result == PC_DISPATCH_ERROR) {
-                            close_reason = "dispatchError";
-                            close_for_protocol_error = 1;
-                            break;
-                        }
-                        if (dispatch_result == PC_DISPATCH_RESPONSE_READY) {
-                            if (pc_send_all(connfd, &response, mcu_tx_sequence) != 0) {
-                                close_reason = "sendFailed";
-                                close_for_protocol_error = 1;
-                                break;
-                            }
-                            mcu_tx_sequence++;
-                        }
-                        /*
-                         * 0103的accepted仅表示入队；真正算法结论在异步0105上报。
-                         * 坏头有界丢弃，完整坏JSON回错后继续；仅恢复超限等致命错误断连。
-                         */
-                        TCP_DIAG(5, frame.command_id);
-                        /* frame.json借用状态机缓冲，必须在处理完成后再reset。 */
-                        pc_sm_reset(&pc_sm);
-                    }
-                }
-                if (close_for_protocol_error) {
-                    TCP_DIAG(4, 0xBEEF00E7);
-                    break;
-                }
-            } else if (n == 0) {
-                /* TCP有序关闭：PC调用close/shutdown，当前连接生命周期结束。 */
-                TCP_DIAG(4, 0xBEEF00E5);
-                close_reason = "peerClosed";
-                break;
-            } else if (rx_error != EWOULDBLOCK && rx_error != EAGAIN) {
-                /* 负数且不是SO_RCVTIMEO产生的暂时无数据，属于真实socket错误。 */
-                pc_trace_rx_error(rx_error);
-                TCP_DIAG(4, 0xBEEF00E6);
-                close_reason = "recvFailed";
-                break;
-            }
-
-            /*
-             * 半帧超时直接关闭而非仅reset：截断正文后已无法可靠确认下一字节
-             * 是旧正文还是新帧头。关闭可让PC以一个干净的新连接重试。
-             */
-            if (pc_sm_is_receiving(&pc_sm) &&
-                (xTaskGetTickCount() - pc_last_byte_tick) > pdMS_TO_TICKS(500U)) {
-                TCP_DIAG(4, 0xBEEF00E8);
-                close_reason = "partialTimeout";
-                break;
-            }
-        }
-
-        pc_trace_closed(close_reason);
+        pc_trace_closed(serve_client(connfd));
         pc_dispatch_disconnected();
         close(connfd);
         TCP_DIAG(3, 0xBEEF0006);       /* 已断开 */

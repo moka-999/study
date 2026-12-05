@@ -1,7 +1,7 @@
 #include "pc_dispatch.h"
+#include "pc_session.h"
 #ifdef B1_MAINTENANCE
 #include "b1_maintenance.h"
-#include "handoff_rk.h"
 #endif
 #include "handoff_mcu.h"
 
@@ -10,51 +10,20 @@
 #include "pc_request_schema.h"
 #include "pc_test_message.h"
 #include "pc_tester_info.h"
-#include "monitor_task.h"
-#include "pwr_ctrl.h"
+#include "pc_device_commands.h"
 #include "result_led.h"
 #include "pc_test_service.h"
+#include "test_execution.h"
 #include "pc_site_control.h"
 #include "pc_power_service.h"
 #if defined(B1_RK_UART)
-#include "log_console.h"
 #include "rk_task_control.h"
-#include <stdio.h>
-#endif
-#if defined(ENABLE_V2_POWER_SIMULATION) && ENABLE_V2_POWER_SIMULATION
-#include "v2_power_sim.h"
-/* 仅替换本文件的电源/测量依赖；正式监测任务、真实RK及Flash不变。 */
-#define pc_power_state       v2_power_sim_state
-#define pc_power_on          v2_power_sim_on
-#define pc_boot_set          v2_power_sim_set_boot
-#define pc_boot_get          v2_power_sim_get_boot
-#define pc_ddr_set           v2_power_sim_set_ddr
-#define pc_sample_get        v2_power_sim_latest
-#else
-#define pc_power_state       pwr_ctrl_get_state
-#define pc_power_on          monitor_request_power_on
-#define pc_boot_set          monitor_set_boot_mode
-#define pc_boot_get          monitor_get_boot_mode
-#define pc_ddr_set           monitor_apply_ddr_config
-#define pc_sample_get        monitor_get_latest
 #endif
 #if defined(ENABLE_RK_GATEWAY_TEST) && ENABLE_RK_GATEWAY_TEST
 #include "rk_gateway_test.h"
 #endif
 
 #include <string.h>
-
-/* 电源命令的终态只能交给发起连接；断线后继续收尾，但不能发给新客户端。 */
-static uint16_t s_power_command;
-static pc_power_action_t s_power_action;
-static uint8_t s_power_owner_connected;
-/* 8888 只有一个业务任务。保存一份已组好的 FUNC/PARA 结果，直至对端 TCP 确认整帧。 */
-static pc_dispatch_response_t s_retained_result;
-static uint8_t s_replay_result;
-#if defined(B1_RK_UART)
-static log_console_power_request_t s_console_power;
-static int64_t s_next_manual_frequency = -1; /* 控制台暂存，只有受理start rk才消费。 */
-#endif
 
 /*
  * 每个命令处理函数只负责本命令的字段校验和本地响应。
@@ -72,23 +41,6 @@ typedef struct {
     pc_command_handler_t handler; /* 命中后调用的唯一处理函数。 */
 } pc_command_entry_t;
 
-/* 复用统一组帧入口，确保所有MCU发送帧固定ServiceID=0并使用本端Seq。 */
-static pc_dispatch_result_t build_response(
-    uint16_t response_command_id,
-    uint32_t mcu_tx_sequence,
-    const uint8_t *json,
-    uint32_t json_length,
-    pc_dispatch_response_t *response)
-{
-    response->command_id = response_command_id;
-    return pc_protocol_build_response(response_command_id, mcu_tx_sequence,
-                                      json, json_length,
-                                      response->data, sizeof(response->data),
-                                      &response->length) == 0
-               ? PC_DISPATCH_RESPONSE_READY
-               : PC_DISPATCH_ERROR;
-}
-
 /*
  * 已收齐且帧头有效的请求，JSON或业务参数错误统一使用0x0006返回，不能把
  * 可定位的坏帧升级为TCP断连。失败固定status=failed；同步控制完成统一返回
@@ -102,8 +54,7 @@ static pc_dispatch_result_t build_command_failure_with_index(
     pc_dispatch_response_t *response)
 {
     if (!request || !error_code) return PC_DISPATCH_ERROR;
-    return pc_command_reply(request->command_id, mcu_tx_sequence, "failed",
-                            error_code, algorithm_index, response);
+    return pc_command_reply(request->command_id, mcu_tx_sequence, "failed", error_code, algorithm_index, response);
 }
 
 /* 非测试命令没有算法计划项编号，保留既有错误响应合同。 */
@@ -161,37 +112,6 @@ static pc_dispatch_result_t build_command_accepted(
                                 "accepted", response);
 }
 
-static int add_i32_array(cJSON *object, const char *name,
-                         const int32_t values[MEMORY_MONITOR_RAIL_COUNT])
-{
-    cJSON *array = cJSON_AddArrayToObject(object, name);
-    if (!array) return 0;
-    for (size_t i = 0U; i < MEMORY_MONITOR_RAIL_COUNT; i++) {
-        cJSON *number = cJSON_CreateNumber(values[i]);
-        if (!number || !cJSON_AddItemToArray(array, number)) {
-            cJSON_Delete(number);
-            return 0;
-        }
-    }
-    return 1;
-}
-
-static int add_number_array(cJSON *object, const char *name,
-                             const double values[MEMORY_MONITOR_RAIL_COUNT])
-{
-    cJSON *array = cJSON_AddArrayToObject(object, name);
-    if (!array) return 0;
-    for (size_t i = 0U; i < MEMORY_MONITOR_RAIL_COUNT; i++) {
-        cJSON *number = cJSON_CreateNumber(values[i]);
-        if (!number || !cJSON_AddItemToArray(array, number)) {
-            cJSON_Delete(number);
-            return 0;
-        }
-    }
-    return 1;
-}
-
-/* 心跳没有必填字段，PC附带的标识不影响MCU回复空对象。 */
 static pc_dispatch_result_t handle_client_heartbeat(
     const pc_protocol_frame_t *request,
     uint32_t mcu_tx_sequence,
@@ -201,8 +121,7 @@ static pc_dispatch_result_t handle_client_heartbeat(
     static const uint8_t empty_json[] = {'{', '}'};
     (void)request;
     (void)root;
-    return build_response(PC_COMMAND_SERVER_HEARTBEAT, mcu_tx_sequence,
-                          empty_json, sizeof(empty_json), response);
+    return pc_response_pack(PC_COMMAND_SERVER_HEARTBEAT, mcu_tx_sequence, empty_json, sizeof(empty_json), response);
 }
 
 /* 查询测试仪信息：每次从W25Q256读取有效FRU，再生成三个已冻结字段。 */
@@ -234,9 +153,8 @@ static pc_dispatch_result_t handle_query_tester_info(
         return PC_DISPATCH_ERROR;
     }
 
-    result = build_response(PC_COMMAND_TESTER_INFO_RESP, mcu_tx_sequence,
-                            (const uint8_t *)json,
-                            (uint32_t)strlen(json), response);
+    result = pc_response_pack(PC_COMMAND_TESTER_INFO_RESP, mcu_tx_sequence, (const uint8_t *)json,
+                              (uint32_t)strlen(json), response);
     cJSON_Delete(info);
     return result;
 }
@@ -287,27 +205,14 @@ static pc_dispatch_result_t handle_shmoo_start(
     return pc_test_shmoo_start(root, sequence, response);
 }
 
-/* 停测、结束整轮或关站已接管OFF，原PC/调试电源命令不能再消费同一事件。 */
-static void cancel_power_reply(void)
-{
-    s_power_command = 0U;
-    s_power_owner_connected = 0U;
-#if defined(B1_RK_UART)
-    if (s_console_power != LOG_CONSOLE_POWER_NONE) {
-        log_console_complete_power_request("cancelled");
-        s_console_power = LOG_CONSOLE_POWER_NONE;
-    }
-#endif
-}
-
 /* 停止单项执行但不结束整轮；只在真实OFF及RK清理完成后异步回复0006。 */
 static pc_dispatch_result_t handle_stop_test(const pc_protocol_frame_t *request,
     uint32_t sequence, const cJSON *root, pc_dispatch_response_t *response)
 {
     (void)root;
-    const char *error = pc_test_service_stop();
-    if (error) return build_command_failure(request, sequence, error, response);
-    cancel_power_reply();
+    business_error_t error = pc_test_service_stop();
+    if (error) return build_command_failure(request, sequence, business_error_name(error), response);
+    pc_session_cancel_power_replies();
     return PC_DISPATCH_NO_RESPONSE;
 }
 
@@ -318,9 +223,9 @@ static pc_dispatch_result_t handle_site_enable(const pc_protocol_frame_t *reques
     int deferred;
     if (pc_site_config_parse(root, &config) != PC_TEST_JSON_OK)
         return build_command_failure(request, sequence, "invalidArgument", response);
-    const char *error = pc_site_configure(&config, &deferred);
-    if (error) return build_command_failure(request, sequence, error, response);
-    if (!pc_site_enabled()) cancel_power_reply();
+    business_error_t error = pc_site_configure(&config, &deferred);
+    if (error) return build_command_failure(request, sequence, business_error_name(error), response);
+    if (!pc_site_enabled()) pc_session_cancel_power_replies();
     return deferred ? build_command_accepted(request, sequence, response)
                     : build_command_success(request, sequence, response);
 }
@@ -341,7 +246,7 @@ static pc_dispatch_result_t handle_round_end(const pc_protocol_frame_t *request,
     if (pc_round_end_parse(root, RESULT_LED_TARGET_COUNT, &failed_mask) != PC_TEST_JSON_OK)
         return build_command_failure(request, sequence, "invalidArgument", response);
     pc_dispatch_result_t result = pc_test_round_end(failed_mask, sequence, response);
-    if (result == PC_DISPATCH_NO_RESPONSE) cancel_power_reply();
+    if (result == PC_DISPATCH_NO_RESPONSE) pc_session_cancel_power_replies();
     return result;
 }
 
@@ -355,404 +260,40 @@ static pc_dispatch_result_t handle_slt_start(const pc_protocol_frame_t *request,
 }
 
 /*
- * 只暴露稳定的业务状态，不把内部等待阶段或PC6/PC7顺序泄漏到线协议。
- * 状态表与pwr_ctrl枚举按下标对应；两个上电等待阶段统一映射为starting。
- */
-static const char *const s_power_state_names[] = {
-    [PWR_CTRL_STATE_OFF]                  = "off",
-    [PWR_CTRL_STATE_WAIT_FIRST_RAIL]      = "starting",
-    [PWR_CTRL_STATE_WAIT_SECOND_RAIL]     = "starting",
-#if !defined(B1_RK_UART)
-    [PWR_CTRL_STATE_WAIT_DDR_READY]       = "starting",
-#endif
-    [PWR_CTRL_STATE_ON]                   = "on",
-#if !defined(B1_RK_UART)
-    [PWR_CTRL_STATE_WAIT_DDR_OFF]         = "stopping",
-#endif
-    [PWR_CTRL_STATE_WAIT_SECOND_RAIL_OFF] = "stopping",
-    [PWR_CTRL_STATE_FAULT]                = "fault",
-};
-
-_Static_assert(sizeof(s_power_state_names) / sizeof(s_power_state_names[0]) ==
-               PWR_CTRL_STATE_FAULT + 1U,
-               "PC power state table must cover pwr_ctrl states");
-
-static const char *power_state_name(pwr_ctrl_state_t state)
-{
-    if ((unsigned int)state >=
-        sizeof(s_power_state_names) / sizeof(s_power_state_names[0]) ||
-        s_power_state_names[state] == NULL) {
-        return "fault";
-    }
-    return s_power_state_names[state];
-}
-
-/* 0x0503读取电源逻辑状态，实际电压由采样命令返回。 */
-static pc_dispatch_result_t handle_query_power_status(
-    const pc_protocol_frame_t *request,
-    uint32_t mcu_tx_sequence,
-    const cJSON *root,
-    pc_dispatch_response_t *response)
-{
-    cJSON *body = NULL;
-    char json[192] = {0};
-    pc_dispatch_result_t result;
-
-    (void)request;
-    (void)root;
-
-    body = cJSON_CreateObject();
-    if (!body ||
-        !cJSON_AddStringToObject(body, "powerState",
-                                 power_state_name(pc_power_state())) ||
-#if defined(ENABLE_V2_POWER_SIMULATION) && ENABLE_V2_POWER_SIMULATION
-        !cJSON_AddNumberToObject(body, "powerCycleCount", v2_power_sim_cycles()) ||
-#endif
-        !cJSON_PrintPreallocated(body, json, sizeof(json), 0)) {
-        cJSON_Delete(body);
-        return PC_DISPATCH_ERROR;
-    }
-
-    result = build_response(PC_COMMAND_POWER_STATUS_RESP, mcu_tx_sequence,
-                            (const uint8_t *)json,
-                            (uint32_t)strlen(json), response);
-    cJSON_Delete(body);
-    return result;
-}
-
-
-/* 先组好受理应答才启动业务。后续0006 completed/failed由next_response发送。 */
-#if !defined(ENABLE_V2_POWER_SIMULATION) || !ENABLE_V2_POWER_SIMULATION
-static pc_dispatch_result_t start_real_power(const pc_protocol_frame_t *request,
-    uint32_t sequence, pc_power_action_t action, pc_dispatch_response_t *response)
-{
-    int result = build_command_accepted(request, sequence, response);
-    if (result != PC_DISPATCH_RESPONSE_READY) return result;
-    const char *error = pc_power_service_start(action, NULL, 0U);
-    if (error) return build_command_failure(request, sequence, error, response);
-    s_power_command = request->command_id;
-    s_power_action = action;
-    s_power_owner_connected = 1U;
-    return result;
-}
-#endif
-
-static pc_dispatch_result_t handle_power_on(
-    const pc_protocol_frame_t *request,
-    uint32_t mcu_tx_sequence,
-    const cJSON *root,
-    pc_dispatch_response_t *response)
-{
-    pwr_ctrl_state_t previous;
-
-    (void)root;
-    previous = pc_power_state();
-    if (previous == PWR_CTRL_STATE_ON)
-        return build_command_success(request, mcu_tx_sequence, response);
-
-#if !defined(ENABLE_V2_POWER_SIMULATION) || !ENABLE_V2_POWER_SIMULATION
-    return start_real_power(request, mcu_tx_sequence, PC_POWER_ON, response);
-#else
-    pwr_ctrl_result_t result = pc_power_on(HAL_GetTick());
-    if (result == PWR_CTRL_OK)
-        return build_command_accepted(request, mcu_tx_sequence, response);
-    if (result == PWR_CTRL_ERR_NOT_CONFIGURED)
-        return build_command_failure(request, mcu_tx_sequence,
-                                     "notConfigured", response);
-    if (result == PWR_CTRL_ERR_BUSY ||
-        result == PWR_CTRL_ERR_RESOURCE_BUSY) {
-        return build_command_failure(request, mcu_tx_sequence,
-                                     "busy", response);
-    }
-    return build_command_failure(request, mcu_tx_sequence,
-                                 "executionFailed", response);
-#endif
-}
-
-/*
- * 下电交给正式编排器直接关轨，不等待RK关机应答；在途互斥由分发入口检查。
- */
-static pc_dispatch_result_t handle_power_off(
-    const pc_protocol_frame_t *request,
-    uint32_t mcu_tx_sequence,
-    const cJSON *root,
-    pc_dispatch_response_t *response)
-{
-    pwr_ctrl_state_t state;
-
-    (void)root;
-    state = pc_power_state();
-    if (state == PWR_CTRL_STATE_OFF)
-        return build_command_success(request, mcu_tx_sequence, response);
-#if defined(ENABLE_V2_POWER_SIMULATION) && ENABLE_V2_POWER_SIMULATION
-    v2_power_sim_off();
-    return build_command_success(request, mcu_tx_sequence, response);
-#else
-    return start_real_power(request, mcu_tx_sequence, PC_POWER_OFF, response);
-#endif
-}
-
-/* 冷重启保留训练目标和当前Boot设置；直接关电、等待、上电和本轮心跳确认逐步推进。 */
-static pc_dispatch_result_t handle_reset_rk(
-    const pc_protocol_frame_t *request,
-    uint32_t mcu_tx_sequence,
-    const cJSON *root,
-    pc_dispatch_response_t *response)
-{
-
-    (void)root;
-#if defined(ENABLE_V2_POWER_SIMULATION) && ENABLE_V2_POWER_SIMULATION
-    pwr_ctrl_state_t state = pc_power_state();
-    if (state == PWR_CTRL_STATE_ON) {
-        v2_power_sim_restart();
-        return build_command_success(request, mcu_tx_sequence, response);
-    }
-    if (state == PWR_CTRL_STATE_OFF)
-        return build_command_failure(request, mcu_tx_sequence,
-                                     "invalidState", response);
-    if (state == PWR_CTRL_STATE_FAULT)
-        return build_command_failure(request, mcu_tx_sequence,
-                                     "executionFailed", response);
-    return build_command_failure(request, mcu_tx_sequence,
-                                 "busy", response);
-#else
-    return start_real_power(request, mcu_tx_sequence, PC_POWER_RESTART, response);
-#endif
-}
-
-static pc_dispatch_result_t handle_set_boot_mode(
-    const pc_protocol_frame_t *request,
-    uint32_t mcu_tx_sequence,
-    const cJSON *root,
-    pc_dispatch_response_t *response)
-{
-    monitor_boot_result_t result;
-    boot_mode_t mode;
-    const cJSON *field = cJSON_GetObjectItemCaseSensitive(root, "bootMode");
-    if (pc_boot_mode_parse(cJSON_GetStringValue(field), &mode) != 0) {
-        return build_command_failure(request, mcu_tx_sequence,
-                                     "invalidArgument", response);
-    }
-
-    result = pc_boot_set(mode);
-    /* 参数/状态/锁忙拒绝未写DAC；成功或不确定的写失败才使旧启动配置失效。 */
-    if (result != MONITOR_BOOT_ERR_PARAM && result != MONITOR_BOOT_ERR_STATE &&
-        result != MONITOR_BOOT_ERR_BUSY)
-        pc_power_service_invalidate();
-    if (result == MONITOR_BOOT_OK)
-        return build_command_success(request, mcu_tx_sequence, response);
-    if (result == MONITOR_BOOT_ERR_STATE)
-        return build_command_failure(request, mcu_tx_sequence,
-                                     "invalidState", response);
-    if (result == MONITOR_BOOT_ERR_BUSY)
-        return build_command_failure(request, mcu_tx_sequence,
-                                     "busy", response);
-    if (result == MONITOR_BOOT_ERR_PARAM)
-        return build_command_failure(request, mcu_tx_sequence,
-                                     "invalidArgument", response);
-    return build_command_failure(request, mcu_tx_sequence,
-                                 "executionFailed", response);
-}
-
-static pc_dispatch_result_t handle_query_boot_mode(
-    const pc_protocol_frame_t *request,
-    uint32_t mcu_tx_sequence,
-    const cJSON *root,
-    pc_dispatch_response_t *response)
-{
-    monitor_boot_result_t load_result;
-    boot_mode_t mode;
-    uint16_t target_mv;
-    cJSON *body = NULL;
-    char json[224] = {0};
-    pc_dispatch_result_t result;
-
-    (void)root;
-    load_result = pc_boot_get(&mode, &target_mv);
-    if (load_result == MONITOR_BOOT_ERR_NOT_SET) {
-        return build_command_failure(request, mcu_tx_sequence,
-                                     "notConfigured", response);
-    }
-    if (load_result == MONITOR_BOOT_ERR_BUSY) {
-        return build_command_failure(request, mcu_tx_sequence,
-                                     "busy", response);
-    }
-    const char *name = load_result == MONITOR_BOOT_OK ? pc_boot_mode_name(mode) : NULL;
-    if (!name) {
-        return build_command_failure(request, mcu_tx_sequence,
-                                     "executionFailed", response);
-    }
-
-    body = cJSON_CreateObject();
-    if (!body ||
-        !cJSON_AddStringToObject(body, "bootMode", name) ||
-        !cJSON_AddNumberToObject(body, "targetMv", target_mv) ||
-        !cJSON_PrintPreallocated(body, json, sizeof(json), 0)) {
-        cJSON_Delete(body);
-        return PC_DISPATCH_ERROR;
-    }
-    result = build_response(PC_COMMAND_BOOT_MODE_RESP, mcu_tx_sequence,
-                            (const uint8_t *)json,
-                            (uint32_t)strlen(json), response);
-    cJSON_Delete(body);
-    return result;
-}
-
-/*
- * 0x0509固定memoryType及字符串mV的vdd1/vdd2/vddq，与0103共用精确编码校验。
- * B1在OFF时只保存下次上电目标；ON时同类型立即调压，不覆盖已保存的训练目标。
- */
-static pc_dispatch_result_t handle_set_ddr_config(
-    const pc_protocol_frame_t *request,
-    uint32_t mcu_tx_sequence,
-    const cJSON *root,
-    pc_dispatch_response_t *response)
-{
-    int16_t steps[DDR_RAIL_COUNT];
-    uint16_t target_mv[DDR_RAIL_COUNT];
-    const char *memory_type;
-    pwr_ctrl_result_t result;
-
-    if (pc_power_parse(root, &memory_type, steps, target_mv) != PC_TEST_JSON_OK) {
-        return build_command_failure(request, mcu_tx_sequence,
-                                     "invalidArgument", response);
-    }
-
-    ddr_memory_type_t type = strcmp(memory_type, "LPDDR4") == 0 ? DDR_MEMORY_LPDDR4 : DDR_MEMORY_LPDDR4X;
-    result = pc_ddr_set(type, steps);
-    /* 明确未执行的拒绝保留标记；成功、故障及未知返回可能已改变供电条件。 */
-    if (result != PWR_CTRL_ERR_PARAM && result != PWR_CTRL_ERR_NOT_CONFIGURED &&
-        result != PWR_CTRL_ERR_BUSY && result != PWR_CTRL_ERR_RESOURCE_BUSY)
-        pc_power_service_invalidate();
-    if (result == PWR_CTRL_OK)
-        return build_command_success(request, mcu_tx_sequence, response);
-    if (result == PWR_CTRL_ERR_PARAM)
-        return build_command_failure(request, mcu_tx_sequence,
-                                     "invalidArgument", response);
-    if (result == PWR_CTRL_ERR_BUSY)
-        return build_command_failure(request, mcu_tx_sequence,
-                                     "invalidState", response);
-    if (result == PWR_CTRL_ERR_RESOURCE_BUSY)
-        return build_command_failure(request, mcu_tx_sequence,
-                                     "busy", response);
-    return build_command_failure(request, mcu_tx_sequence,
-                                 "executionFailed", response);
-}
-
-/* 0x0601只复制监测任务发布的快照，TCP任务绝不直接访问PAC/TPS/AD。 */
-static pc_dispatch_result_t handle_query_power_monitor(
-    const pc_protocol_frame_t *request,
-    uint32_t mcu_tx_sequence,
-    const cJSON *root,
-    pc_dispatch_response_t *response)
-{
-    monitor_snapshot_t snapshot;
-    cJSON *body = NULL;
-    char json[PC_DISPATCH_RESPONSE_CAPACITY - PC_PROTOCOL_HEADER_SIZE] = {0};
-    uint8_t valid_mask;
-    double current_ma[MEMORY_MONITOR_RAIL_COUNT];
-    double power_mw[MEMORY_MONITOR_RAIL_COUNT];
-    pc_dispatch_result_t result;
-
-    (void)root;
-    if (!pc_sample_get(&snapshot)) {
-        return build_command_failure(request, mcu_tx_sequence,
-                                     "executionFailed", response);
-    }
-
-    /* 首版只公开实际电压及IDD/功率；TPS STATUS是读清事件，暂不伪装成健康态。 */
-    valid_mask = snapshot.memory.valid_mask &
-                 (MEMORY_MONITOR_VALID_VOLTAGE | MEMORY_MONITOR_VALID_IDD);
-    body = cJSON_CreateObject();
-    if (!body ||
-        !cJSON_AddNumberToObject(body, "sampleAgeMs",
-                                 (uint32_t)(HAL_GetTick() -
-                                            snapshot.timestamp_ms)) ||
-        !cJSON_AddStringToObject(body, "samplePowerState",
-                                 power_state_name(snapshot.power_state)) ||
-        !cJSON_AddNumberToObject(body, "validMask", valid_mask)) {
-        cJSON_Delete(body);
-        return PC_DISPATCH_ERROR;
-    }
-
-    /* 未置位的整组字段直接省略，不能把清零缓冲冒充0V或0mA实测值。 */
-    if ((valid_mask & MEMORY_MONITOR_VALID_VOLTAGE) != 0U &&
-        !add_i32_array(body, "voltageMv", snapshot.memory.voltage_mv)) {
-        cJSON_Delete(body);
-        return PC_DISPATCH_ERROR;
-    }
-    if ((valid_mask & MEMORY_MONITOR_VALID_IDD) != 0U) {
-        for (size_t rail = 0U; rail < MEMORY_MONITOR_RAIL_COUNT; rail++) {
-            /* 内部保留µA，只在JSON边界换成mA数值，避免提前舍掉小电流。 */
-            current_ma[rail] = (double)snapshot.memory.idd[rail].current_ua / 1000.0;
-            power_mw[rail] = snapshot.memory.idd[rail].power_mw;
-        }
-        if (!add_number_array(body, "currentMa", current_ma) ||
-            !add_number_array(body, "powerMw", power_mw)) {
-            cJSON_Delete(body);
-            return PC_DISPATCH_ERROR;
-        }
-    }
-
-#if defined(ENABLE_V2_POWER_SIMULATION) && ENABLE_V2_POWER_SIMULATION
-    if (!v2_power_sim_add_statistics(body)) {
-        cJSON_Delete(body);
-        return PC_DISPATCH_ERROR;
-    }
-#elif defined(B1_RK_UART)
-    idd_stats_t stats;
-    if (!monitor_idd_get(&stats) || !pc_test_add_statistics(body, &stats)) {
-        cJSON_Delete(body);
-        return PC_DISPATCH_ERROR;
-    }
-#endif
-    if (!cJSON_PrintPreallocated(body, json, sizeof(json), 0)) {
-        cJSON_Delete(body);
-        return PC_DISPATCH_ERROR;
-    }
-    result = build_response(PC_COMMAND_POWER_MONITOR_RESP, mcu_tx_sequence,
-                            (const uint8_t *)json,
-                            (uint32_t)strlen(json), response);
-    cJSON_Delete(body);
-    return result;
-}
-
-
-/*
  * PC命令表：新增命令时编写一个处理函数，并在此添加一项，CommandID不可重复。
  * 当前合同按CommandID查找；ServiceID已在帧状态机固定校验为0。
  * 命令集合在编译时确定，使用只读表，无需启动注册或额外RAM登记表。
  * 反向命令显式返回invalidDirection；未登记命令返回notSupported。
  */
 static const pc_command_entry_t s_command_table[] = {
-    {PC_COMMAND_SERVER_HEARTBEAT,  reject_response_command}, /* MCU -> PC，拒收。 */
-    {PC_COMMAND_CLIENT_HEARTBEAT,  handle_client_heartbeat},  /* PC -> MCU，回复{}。 */
-    {PC_COMMAND_COMMAND_RESP,      reject_response_command}, /* MCU -> PC，拒收。 */
+    {PC_COMMAND_SERVER_HEARTBEAT, reject_response_command},   /* MCU -> PC，拒收。 */
+    {PC_COMMAND_CLIENT_HEARTBEAT, handle_client_heartbeat},   /* PC -> MCU，回复{}。 */
+    {PC_COMMAND_COMMAND_RESP, reject_response_command},       /* MCU -> PC，拒收。 */
     {PC_COMMAND_QUERY_TESTER_INFO, handle_query_tester_info}, /* PC -> MCU，读取FRU。 */
-    {PC_COMMAND_TESTER_INFO_RESP,  reject_response_command}, /* MCU -> PC，拒收。 */
-    {PC_COMMAND_START_TEST,        handle_start_test},        /* 轮内FUNC，最终上报0105。 */
-    {PC_COMMAND_STOP_TEST,         handle_stop_test},         /* 中止执行并关RK，保留整轮。 */
+    {PC_COMMAND_TESTER_INFO_RESP, reject_response_command},   /* MCU -> PC，拒收。 */
+    {PC_COMMAND_START_TEST, handle_start_test},               /* 轮内FUNC，最终上报0105。 */
+    {PC_COMMAND_STOP_TEST, handle_stop_test},                 /* 中止执行并关RK，保留整轮。 */
     {PC_COMMAND_TEST_RESULT_REPORT, reject_response_command}, /* MCU→PC，拒收。 */
-    {PC_COMMAND_ROUND_BEGIN,       handle_round_begin},       /* 建立当前连接的整轮。 */
-    {PC_COMMAND_ROUND_END,         handle_round_end},         /* 汇总灯、停止当前测试并下电。 */
-    {PC_COMMAND_PARA_START,        handle_start_test},        /* 轮内PARA，最终上报0109。 */
-    {PC_COMMAND_PARA_RESULT,       reject_response_command},  /* MCU→PC，拒收。 */
-    {PC_COMMAND_SLT_START,         handle_slt_start},         /* 电源/Boot准备，不等待RK。 */
-    {PC_COMMAND_SITE_ENABLE,       handle_site_enable},      /* 站点开关与两镜像DUT灯，不受算法busy限制。 */
-    {PC_COMMAND_CHIP_INFO,         reject_response_command}, /* 010D仅由MCU主动上报。 */
-    {PC_COMMAND_SHMOO_START,       handle_shmoo_start},
-    {PC_COMMAND_SHMOO_RESULT,      reject_response_command},
-    {PC_COMMAND_POWER_ON,          handle_power_on},          /* 非阻塞上电请求。 */
-    {PC_COMMAND_POWER_OFF,         handle_power_off},         /* 直接关电，仍须通过在途互斥。 */
-    {PC_COMMAND_QUERY_POWER_STATUS, handle_query_power_status}, /* PC -> MCU，只读。 */
-    {PC_COMMAND_POWER_STATUS_RESP, reject_response_command},  /* MCU -> PC，拒收。 */
-    {PC_COMMAND_RESET_RK,          handle_reset_rk},          /* 冷重启并等待普通心跳。 */
-    {PC_COMMAND_SET_BOOT_MODE,     handle_set_boot_mode},     /* OFF状态写Boot DAC。 */
-    {PC_COMMAND_QUERY_BOOT_MODE,   handle_query_boot_mode},   /* 查询已配置模式。 */
-    {PC_COMMAND_BOOT_MODE_RESP,    reject_response_command},  /* MCU -> PC，拒收。 */
-    {PC_COMMAND_SET_DDR_CONFIG, handle_set_ddr_config},       /* 选择类型/三轨拉偏。 */
-    {PC_COMMAND_QUERY_POWER_MONITOR, handle_query_power_monitor}, /* 读取缓存快照。 */
-    {PC_COMMAND_POWER_MONITOR_RESP, reject_response_command}, /* MCU -> PC，拒收。 */
+    {PC_COMMAND_ROUND_BEGIN, handle_round_begin},             /* 建立当前连接的整轮。 */
+    {PC_COMMAND_ROUND_END, handle_round_end},                 /* 汇总灯、停止当前测试并下电。 */
+    {PC_COMMAND_PARA_START, handle_start_test},               /* 轮内PARA，最终上报0109。 */
+    {PC_COMMAND_PARA_RESULT, reject_response_command},        /* MCU→PC，拒收。 */
+    {PC_COMMAND_SLT_START, handle_slt_start},                 /* 电源/Boot准备，不等待RK。 */
+    {PC_COMMAND_SITE_ENABLE, handle_site_enable},    /* 站点开关与两镜像DUT灯，不受算法busy限制。 */
+    {PC_COMMAND_CHIP_INFO, reject_response_command}, /* 010D仅由MCU主动上报。 */
+    {PC_COMMAND_SHMOO_START, handle_shmoo_start},
+    {PC_COMMAND_SHMOO_RESULT, reject_response_command},
+    {PC_COMMAND_POWER_ON, pc_device_handle_power_on},   /* 非阻塞上电请求。 */
+    {PC_COMMAND_POWER_OFF, pc_device_handle_power_off}, /* 直接关电，仍须通过在途互斥。 */
+    {PC_COMMAND_QUERY_POWER_STATUS, pc_device_handle_query_power_status},   /* PC -> MCU，只读。 */
+    {PC_COMMAND_POWER_STATUS_RESP, reject_response_command},                /* MCU -> PC，拒收。 */
+    {PC_COMMAND_RESET_RK, pc_device_handle_reset_rk},                       /* 冷重启并等待普通心跳。 */
+    {PC_COMMAND_SET_BOOT_MODE, pc_device_handle_set_boot_mode},             /* OFF状态写Boot DAC。 */
+    {PC_COMMAND_QUERY_BOOT_MODE, pc_device_handle_query_boot_mode},         /* 查询已配置模式。 */
+    {PC_COMMAND_BOOT_MODE_RESP, reject_response_command},                   /* MCU -> PC，拒收。 */
+    {PC_COMMAND_SET_DDR_CONFIG, pc_device_handle_set_ddr_config},           /* 选择类型/三轨拉偏。 */
+    {PC_COMMAND_QUERY_POWER_MONITOR, pc_device_handle_query_power_monitor}, /* 读取缓存快照。 */
+    {PC_COMMAND_POWER_MONITOR_RESP, reject_response_command},               /* MCU -> PC，拒收。 */
 };
 
 pc_dispatch_result_t pc_dispatch_handle(
@@ -842,235 +383,4 @@ pc_dispatch_result_t pc_dispatch_handle(
     /* 统一收尾：处理函数无论成功、拒绝还是不响应，请求JSON都只释放一次。 */
     cJSON_Delete(root);
     return result;
-}
-
-#if defined(B1_RK_UART)
-const char *pc_dispatch_debug_set(const char *name, int64_t value)
-{
-    if (!name) return "invalidArgument";
-#ifdef B1_MAINTENANCE
-    if (b1_maintenance_active()) return "busy";
-#endif
-    if (!pc_site_enabled()) return "siteDisabled";
-    if (strcmp(name, "Freq") == 0 || strcmp(name, "freq") == 0) {
-        if (value < -1) return "invalidArgument";
-        s_next_manual_frequency = value;
-        return NULL;
-    }
-    int index = pc_timing_field_index(name);
-    if (index < 0) return "invalidTiming";
-    if (value < 0 || value > UINT32_MAX) return "invalidArgument";
-    if (pc_test_service_busy() || pc_power_service_busy() || s_power_command || handoff_mcu_busy()) return "busy";
-    const char *error = rk_task_set_timing(pc_timing_command((unsigned)index), (uint32_t)value);
-    /* 写入可能改变当前RK配置，下一次正式带电源参数的测试须重新准备。 */
-    if (!error) pc_power_service_invalidate();
-    return error;
-}
-
-/* 本地串口与PC共用唯一TCP业务上下文，避免跨任务检查busy后再操作电源的竞争。
- * 只复用PREPARE_SLT的冷启动/Boot步骤，不建立SLT测试占用，也不等待RK心跳。
- */
-static void poll_console_power(void)
-{
-    const char *error;
-    if (s_console_power != LOG_CONSOLE_POWER_NONE) {
-        pc_power_action_t action = s_console_power == LOG_CONSOLE_POWER_END_RK ? PC_POWER_OFF : PC_POWER_PREPARE_SLT;
-        if (pc_power_service_take(action, &error)) {
-            log_console_complete_power_request(error);
-            s_console_power = LOG_CONSOLE_POWER_NONE;
-        }
-        return;
-    }
-    log_console_power_request_t request = log_console_take_power_request();
-    if (request == LOG_CONSOLE_POWER_NONE) return;
-#ifdef B1_MAINTENANCE
-    if (b1_maintenance_active()) {
-        log_console_complete_power_request("busy");
-        return;
-    }
-#endif
-    if (!pc_site_enabled()) {
-        log_console_complete_power_request("siteDisabled");
-        return;
-    }
-    if (!handoff_mcu_power_allowed(request == LOG_CONSOLE_POWER_END_RK)) {
-        log_console_complete_power_request("busy");
-        return;
-    }
-    if (pc_test_service_busy() || pc_power_service_busy() || s_power_command || rk_task_set_pending()) {
-        log_console_complete_power_request("busy");
-        return;
-    }
-    pc_power_target_t target = {
-        .memory_type = request == LOG_CONSOLE_POWER_START_LPDDR4 ? DDR_MEMORY_LPDDR4 : DDR_MEMORY_LPDDR4X,
-        .boot_mode = BOOT_MODE_FSPI_M1,
-        .manual_boot = 1U,
-        .manual_frequency = s_next_manual_frequency,
-    };
-    int starting = request != LOG_CONSOLE_POWER_END_RK;
-    const int16_t nominal[DDR_RAIL_COUNT] = {0};
-    if (starting && ddr_power_build_step_targets(target.memory_type, nominal, target.mv) != IF_OK) {
-        log_console_complete_power_request("invalidArgument");
-        return;
-    }
-    error = pc_power_service_start(starting ? PC_POWER_PREPARE_SLT : PC_POWER_OFF, starting ? &target : NULL, 1U);
-    if (error) log_console_complete_power_request(error);
-    else {
-        if (starting) s_next_manual_frequency = -1;
-        s_console_power = request;
-    }
-}
-#endif
-
-#if defined(B1_RK_UART)
-/* 调试文字命令在业务所属任务执行，回复直接送回原调试端。 */
-static void handle_console_debug(char *command, char *reply, size_t capacity)
-{
-    if (strcmp(command, "test status") == 0) {
-        pc_test_format_status(reply, capacity);
-        return;
-    }
-    char *name = command + 4U; /* 控制台只交付完整的set行或test status。 */
-    char *number = strchr(name, ' ');
-    int64_t value;
-    if (number) *number++ = '\0';
-    int frequency = strcmp(name, "freq") == 0 || strcmp(name, "Freq") == 0;
-    if (!number || !*name || !pc_timing_integer(number, frequency, &value) || value < -1) {
-        (void)snprintf(reply, capacity, "\r\n[RK TIMING] invalidArgument; use: set <timing|freq> <decimal>\r\n");
-        return;
-    }
-    const char *error = pc_dispatch_debug_set(name, value);
-    const char *status = error ? error : (frequency ? "next manual start" : "queued");
-    (void)snprintf(reply, capacity, "\r\n[RK TIMING] set %s %s %s\r\n", name, number, status);
-}
-#endif
-
-void pc_dispatch_poll(void)
-{
-#if defined(B1_RK_UART)
-#ifdef B1_MAINTENANCE
-    /* 业务门禁在唯一 TCP 上下文交接；网络维护任务只持有获准的会话。 */
-    if (b1_maintenance_admission_requested()) {
-        int idle = !pc_site_maintenance_busy() && !pc_test_maintenance_busy() && !s_power_command &&
-                   !pc_dispatch_result_pending() && s_console_power == LOG_CONSOLE_POWER_NONE &&
-                   !pc_power_service_busy() && !handoff_mcu_busy() && rk_task_handoff_idle() &&
-                   !rk_task_set_pending() && pc_power_state() == PWR_CTRL_STATE_OFF;
-        b1_maintenance_decide(idle);
-    }
-#endif
-    /* 先处理人工中止，避免本次轮询继续执行已经到期的上电步骤。 */
-    if (log_console_take_force_off()) {
-#ifdef B1_MAINTENANCE
-        const char *error = b1_maintenance_active() ? "busy" : pc_test_service_stop_console();
-#else
-        const char *error = pc_test_service_stop_console();
-#endif
-        if (error) log_console_complete_force_off(error);
-        else cancel_power_reply();
-    }
-#endif
-    pc_power_service_poll();
-    if (s_power_command && !s_power_owner_connected) {
-        const char *error;
-        if (pc_power_service_take(s_power_action, &error)) s_power_command = 0U;
-    }
-#if defined(B1_RK_UART)
-    log_console_service_debug(handle_console_debug);
-    poll_console_power();
-    char name[LOG_CONSOLE_FUNC_NAME_SIZE];
-    if (log_console_take_func(name)) {
-        const char *error =
-#ifdef B1_MAINTENANCE
-                            b1_maintenance_active() ||
-#endif
-                            s_power_command || s_console_power != LOG_CONSOLE_POWER_NONE
-                                ? "busy" : pc_test_service_start_console_func(name);
-        if (error) {
-            char reply[128];
-            const char *hint = strcmp(error, "powerOff") == 0 ? "; use start rk <LPDDR4|LPDDR4X>" :
-                               strcmp(error, "notReady") == 0 ? "; check SPL ready" : "";
-            (void)snprintf(reply, sizeof(reply), "\r\n[func] %s failed: %s%s\r\n", name, error, hint);
-            log_console_complete_func(reply);
-        }
-    }
-#endif
-#if defined(ENABLE_V2_POWER_SIMULATION) && ENABLE_V2_POWER_SIMULATION
-    v2_power_sim_poll();
-#endif
-    /* 断线时仍推进业务；能交付的测试结果留给 8888 的发送循环领取。 */
-#if !defined(ENABLE_RK_GATEWAY_TEST) || !ENABLE_RK_GATEWAY_TEST
-    (void)pc_test_service_poll(0U, NULL);
-#endif
-}
-
-int pc_dispatch_next_response(uint32_t sequence, pc_dispatch_response_t *response)
-{
-    const char *error;
-    if (response && pc_site_take_reply(&error)) {
-        pc_protocol_frame_t request = {.command_id = PC_COMMAND_SITE_ENABLE};
-        return error ? build_command_failure(&request, sequence, error, response)
-                     : build_command_success(&request, sequence, response);
-    }
-    if (s_power_command && s_power_owner_connected && response &&
-        pc_power_service_take(s_power_action, &error)) {
-        pc_protocol_frame_t request = {.command_id = s_power_command};
-        s_power_command = 0U;
-        return error ? build_command_failure(&request, sequence, error, response)
-                     : build_command_success(&request, sequence, response);
-    }
-#if defined(ENABLE_RK_GATEWAY_TEST) && ENABLE_RK_GATEWAY_TEST
-    /* 旧隔离镜像仍只有一个RK结果消费者，不能与正式业务同时抢队列。 */
-    return rk_gateway_test_poll(sequence, response);
-#else
-    if (s_retained_result.length != 0U) {
-        if (!s_replay_result || !response) return PC_DISPATCH_NO_RESPONSE;
-        /* 正文沿用断线前的实际测量值，帧头使用新连接自己的发送序号。 */
-        response->result_index = s_retained_result.result_index;
-        return build_response(s_retained_result.command_id, sequence,
-            s_retained_result.data + PC_PROTOCOL_HEADER_SIZE,
-            s_retained_result.length - PC_PROTOCOL_HEADER_SIZE, response);
-    }
-    int ready = pc_test_service_poll(sequence, response);
-    if (ready == PC_DISPATCH_RESPONSE_READY &&
-        (response->command_id == PC_COMMAND_TEST_RESULT_REPORT ||
-         response->command_id == PC_COMMAND_PARA_RESULT)) {
-        s_retained_result = *response;
-    }
-    return ready;
-#endif
-}
-
-void pc_dispatch_response_sent(uint16_t command)
-{
-    if (command == PC_COMMAND_TEST_RESULT_REPORT || command == PC_COMMAND_PARA_RESULT)
-        s_replay_result = 0U;
-    if (command == PC_COMMAND_CHIP_INFO) pc_test_chip_info_sent();
-    if (command == PC_COMMAND_SHMOO_RESULT) pc_test_shmoo_point_sent();
-}
-
-void pc_dispatch_discard_result(void)
-{
-    s_retained_result.length = 0U;
-    s_replay_result = 0U;
-}
-
-int pc_dispatch_result_pending(void)
-{
-    return s_retained_result.length != 0U;
-}
-
-void pc_dispatch_result_acked(void)
-{
-    if (!s_replay_result) pc_dispatch_discard_result();
-}
-
-void pc_dispatch_disconnected(void)
-{
-    s_replay_result = s_retained_result.length != 0U;
-    s_power_owner_connected = 0U;
-    pc_site_disconnected();
-    pc_test_service_disconnected();
-#if defined(ENABLE_RK_GATEWAY_TEST) && ENABLE_RK_GATEWAY_TEST
-    rk_gateway_test_disconnect();
-#endif
 }

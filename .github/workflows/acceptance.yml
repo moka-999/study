@@ -1,0 +1,33 @@
+name: B1 offline acceptance
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+
+jobs:
+  firmware:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check changed lines for whitespace errors
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if git rev-parse --verify --quiet "${BASE}^{commit}" >/dev/null; then
+            git diff --check "$BASE" HEAD
+          else
+            git show --format= --check HEAD
+          fi
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi libnewlib-arm-none-eabi qemu-system-arm ninja-build python3-cryptography
+      - name: Build and verify Boot and App
+        run: |
+          cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Debug -DPython3_EXECUTABLE=/usr/bin/python3 -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/gcc-arm-none-eabi.cmake"
+          cmake --build build/ci
+          /usr/bin/python3 tools/direct_flash.py --image build/ci/b1.bin --target b1-h743 --check-only
+      - name: Run host and Cortex-M7 tests
+        run: /usr/bin/python3 -B -X utf8 tests/check_offline.py --build-dir build/ci

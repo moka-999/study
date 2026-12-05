@@ -28,6 +28,7 @@
 #ifndef __PAC1934_H
 #define __PAC1934_H
 #include "hal_if.h"
+#include "pac1934_measurement.h"
 #include <stdint.h>
 
 /* 寄存器地址 */
@@ -94,13 +95,6 @@ typedef struct {
     uint16_t vsense;          /* 16位采样电阻压差码，不是电流。 */
     uint32_t vpower;          /* 已从线上bit31..4右移对齐的28位功率码。 */
 } pac1934_chan_t;
-
-typedef struct {
-    uint32_t vbus_mv;         /* 电压mV，向下取整。 */
-    uint32_t current_ma;      /* 旧诊断接口的整数mA；统计和PC响应使用current_ua换算。 */
-    uint32_t power_mw;        /* 功率mW，向下取整。 */
-    uint64_t current_ua;      /* 保留低电流信息的µA值；不是1µA精度承诺。 */
-} pac1934_measurement_t;
 
 /*
  * 全部接口为同步调用：上层须串行保护完整刷新/等待/读取事务。

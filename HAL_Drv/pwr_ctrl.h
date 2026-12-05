@@ -13,6 +13,7 @@
 
 #include <stdint.h>
 #include "ddr_power.h"
+#include "pwr_ctrl_state.h"
 
 /* PC6与PC7的先后由板级配置显式选择，联调初值仍须真板验收。 */
 typedef enum {
@@ -30,24 +31,6 @@ typedef struct {
     uint32_t second_to_tps_config_delay_ms;
     uint32_t system_rail_off_spacing_ms;
 } pwr_ctrl_config_t;
-
-typedef enum {
-    PWR_CTRL_STATE_OFF = 0,
-    PWR_CTRL_STATE_WAIT_FIRST_RAIL,
-    PWR_CTRL_STATE_WAIT_SECOND_RAIL,
-    PWR_CTRL_STATE_ON,
-    PWR_CTRL_STATE_WAIT_SECOND_RAIL_OFF,
-    PWR_CTRL_STATE_FAULT,
-} pwr_ctrl_state_t;
-
-typedef enum {
-    PWR_CTRL_OK = 0,
-    PWR_CTRL_ERR_PARAM = -1,
-    PWR_CTRL_ERR_NOT_CONFIGURED = -2,
-    PWR_CTRL_ERR_BUSY = -3,
-    PWR_CTRL_ERR_FAULT = -4,
-    PWR_CTRL_ERR_RESOURCE_BUSY = -5,
-} pwr_ctrl_result_t;
 
 /* 初始化 GPIO 并强制全部电源关闭；config=NULL 时禁止执行上电。 */
 void pwr_ctrl_init(const pwr_ctrl_config_t *config);
@@ -91,7 +74,5 @@ void pwr_ctrl_process(uint32_t now_ms);
 /* FAULT 清除会再次强制全部关闭，之后回到 OFF。 */
 void pwr_ctrl_clear_fault(void);
 
-pwr_ctrl_state_t pwr_ctrl_get_state(void);
-uint8_t pwr_ctrl_is_configured(void);
 
 #endif

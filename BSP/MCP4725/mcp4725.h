@@ -9,6 +9,7 @@
 #define MCP4725_H
 
 #include "hal_if.h"
+#include "boot_mode.h"
 #include <stdint.h>
 
 #define MCP4725_ADDR_A0_LOW  0x60U
@@ -20,17 +21,6 @@ typedef enum {
     MCP4725_POWER_DOWN_100K,
     MCP4725_POWER_DOWN_500K,
 } mcp4725_power_mode_t;
-
-typedef enum {
-    BOOT_MODE_USB_MASKROM = 0,
-    BOOT_MODE_SD_CARD,
-    BOOT_MODE_EMMC,
-    BOOT_MODE_FSPI_M0,
-    BOOT_MODE_FSPI_M1,
-    BOOT_MODE_FSPI_M2,
-    BOOT_MODE_EMMC_SD,
-    BOOT_MODE_COUNT,
-} boot_mode_t;
 
 typedef struct {
     i2c_if_t *bus;

@@ -1,32 +1,18 @@
 #ifndef DDR_VOLTAGE_H
 #define DDR_VOLTAGE_H
 
-#include "tps62868.h"
+#include <stdint.h>
 
-#define DDR_RAIL_VDD1   0
-#define DDR_RAIL_VDD2   1
-#define DDR_RAIL_VDDQ   2
-#define DDR_RAIL_COUNT  3
+#define DDR_RAIL_VDD1 0
+#define DDR_RAIL_VDD2 1
+#define DDR_RAIL_VDDQ 2
+#define DDR_RAIL_COUNT 3
 
 /* 各轨默认目标电压 (mV) */
-#define DDR_VDD1_DEFAULT_MV  1800
-#define DDR_VDD2_DEFAULT_MV  1100
-#define DDR_VDDQ_DEFAULT_MV  600
+#define DDR_VDD1_DEFAULT_MV 1800
+#define DDR_VDD2_DEFAULT_MV 1100
+#define DDR_VDDQ_DEFAULT_MV 600
 #define DDR_LPDDR4_VDDQ_DEFAULT_MV 1100
-
-/*
- * TPS寄存器的物理可写范围。VDD1使用×2器件，原生分辨率为10mV；
- * VDD2/VDDQ使用×1器件，原生分辨率为5mV。上层steps直接使用各轨原生步进。
- * 这些上限是“芯片能写”而不是“DDR安全”上限，极端值可能永久损坏被测器件。
- */
-#define DDR_VDD1_FACTOR_X10      TPS62868_FACTOR_2X0
-#define DDR_VDDX_FACTOR_X10      TPS62868_FACTOR_1X0
-#define DDR_VDD1_STEP_MV         (TPS62868_BASE_STEP_MV * DDR_VDD1_FACTOR_X10 / 10U)
-#define DDR_VDDX_STEP_MV         (TPS62868_BASE_STEP_MV * DDR_VDDX_FACTOR_X10 / 10U)
-#define DDR_VDD1_WRITABLE_MIN_MV (TPS62868_BASE_MIN_MV * DDR_VDD1_FACTOR_X10 / 10U)
-#define DDR_VDD1_WRITABLE_MAX_MV (TPS62868_BASE_MAX_MV * DDR_VDD1_FACTOR_X10 / 10U)
-#define DDR_VDDX_WRITABLE_MIN_MV (TPS62868_BASE_MIN_MV * DDR_VDDX_FACTOR_X10 / 10U)
-#define DDR_VDDX_WRITABLE_MAX_MV (TPS62868_BASE_MAX_MV * DDR_VDDX_FACTOR_X10 / 10U)
 
 /*
  * 被测器件类型只影响VDDQ标称值：LPDDR4为1.1V，LPDDR4X为0.6V。
@@ -62,8 +48,7 @@ int ddr_voltage_targets_valid(const uint16_t mv[DDR_RAIL_COUNT]);
  * @return IF_OK三个目标可写；IF_ERR参数、算术范围或编码步进不合法。
  * @note 纯计算，不写硬件；TPS可写范围不代表DDR安全范围。
  */
-int  ddr_power_build_step_targets(ddr_memory_type_t type,
-                                  const int16_t steps[DDR_RAIL_COUNT],
-                                  uint16_t mv[DDR_RAIL_COUNT]);
+int ddr_power_build_step_targets(ddr_memory_type_t type, const int16_t steps[DDR_RAIL_COUNT],
+                                 uint16_t mv[DDR_RAIL_COUNT]);
 
 #endif

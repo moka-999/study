@@ -5,7 +5,10 @@
 #include <stdio.h>
 #include <string.h>
 
-#define CHECK(expr) do { if (!(expr)) return __LINE__; } while (0)
+#define CHECK(expr)                                                                                                    \
+    do {                                                                                                               \
+        if (!(expr)) return __LINE__;                                                                                  \
+    } while (0)
 
 static struct {
     const i2c_if_t *bus;
@@ -27,19 +30,19 @@ i2c_if_t i2c1_if = {.write_reg = capture_write};
 i2c_if_t i2c2_if = {.write_reg = capture_write};
 i2c_if_t i2c4_if = {.write_reg = capture_write};
 
-static int parse_axis(const char *rail, const char *min, const char *max,
-                      const char *step, pc_shmoo_plan_t *plan)
+static int parse_axis(const char *rail, const char *min, const char *max, const char *step, pc_shmoo_plan_t *plan)
 {
     char json[256];
     int length = snprintf(json, sizeof(json),
-        "{\"algorithmType\":\"functional\",\"algorithmName\":\"mats\",\"shmoo\":{"
-        "\"x\":{\"type\":\"%s\",\"min\":%s,\"max\":%s,\"step\":%s},"
-        "\"y\":{\"type\":\"Freq\",\"min\":-1,\"max\":-1}}}", rail, min, max, step);
+                          "{\"algorithmType\":\"functional\",\"algorithmName\":\"mats\",\"shmoo\":{"
+                          "\"x\":{\"type\":\"%s\",\"min\":%s,\"max\":%s,\"step\":%s},"
+                          "\"y\":{\"type\":\"Freq\",\"min\":-1,\"max\":-1}}}",
+                          rail, min, max, step);
     if (length <= 0 || (size_t)length >= sizeof(json)) return -1;
     cJSON *root = cJSON_Parse(json);
     if (!root) return -1;
-    const char *error = pc_shmoo_parse(root, plan);
-    int result = !error ? 1 : strcmp(error, "invalidArgument") == 0 ? 0 : -1;
+    business_error_t error = pc_shmoo_parse(root, plan);
+    int result = error == BUSINESS_OK ? 1 : error == BUSINESS_INVALID_ARGUMENT ? 0 : -1;
     cJSON_Delete(root);
     return result;
 }
@@ -59,8 +62,7 @@ int test_ddr_voltage(void)
     pc_timing_parameters_t timing = {0};
     for (unsigned rail = 0; rail < DDR_RAIL_COUNT; ++rail) {
         pc_power_target_t target = {.memory_type = DDR_MEMORY_LPDDR4X, .mv = {1800, 1100, 600}};
-        CHECK(parse_axis(cases[rail].rail, cases[rail].min, cases[rail].max,
-                         cases[rail].step, &plan) == 1);
+        CHECK(parse_axis(cases[rail].rail, cases[rail].min, cases[rail].max, cases[rail].step, &plan) == 1);
         for (unsigned code = 0; code <= UINT8_MAX; ++code) {
             pc_shmoo_apply(&plan, &target, &timing);
             CHECK(target.mv[rail] == cases[rail].zero_mv + code * cases[rail].step_mv);

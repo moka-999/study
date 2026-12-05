@@ -20,7 +20,7 @@
 #include "main.h"
 #include "uart_router.h"
 #include "pwr_ctrl.h"
-#include "pc_test_service.h"
+#include "test_execution.h"
 #include "pc_site_control.h"
 #include "pc_power_service.h"
 #include "task_watchdog.h"

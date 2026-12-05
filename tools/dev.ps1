@@ -112,24 +112,8 @@ Write-Host "B1本地调试地址：${testIp}:8888；B2配置后仍可动态切�
 Write-Host "完整Boot+App：$(Join-Path $buildDir 'b1.elf')、$image"
 Write-Host "Debug 工具网络升级包：$(Join-Path $buildDir 'b1-app.ota')"
 if ($Task -eq 'check') {
-    function Invoke-Check([string]$script, [string[]]$options = @()) {
-        Write-Host "Running $script $options"
-        & $python -B -X utf8 (Join-Path $repo "tests/$script") @options
-        if ($LASTEXITCODE -ne 0) { throw "$script failed (exit $LASTEXITCODE)" }
-    }
-
-    Invoke-Check 'verify_project.py' @('--require-images', '--build-dir', $buildDir)
-    Invoke-Check 'verify_b1_ota_image.py' @($buildDir)
-    foreach ($script in @('test_pc_power_protocol.py', 'test_manifest.py', 'test_legacy_flash.py',
-                          'test_direct_flash.py', 'verify_b1_ota_boot.py', 'verify_boot_ip_record.py')) {
-        Invoke-Check $script
-    }
-    foreach ($script in @('verify_board_identity.py', 'verify_power_sequence.py', 'verify_pc_start_c.py',
-                          'verify_maintenance_app.py', 'verify_pac1934.py')) {
-        Invoke-Check $script @('--compiler', $compiler)
-    }
-    Invoke-Check 'verify_pc_business.py' @('--compiler', $compiler, '--all-configs')
-    Write-Host 'PASS: B1 firmware build, signed images and all offline checks'
+    & $python -B -X utf8 (Join-Path $repo 'tests/check_offline.py') --build-dir $buildDir --compiler $compiler
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 if ($Task -eq 'flash') {
     $download = @('-B', '-X', 'utf8', (Join-Path $PSScriptRoot 'direct_flash.py'),

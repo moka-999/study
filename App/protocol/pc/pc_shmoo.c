@@ -36,80 +36,77 @@ static int read_axis_value(const cJSON *object, const char *key, int64_t *value)
 static int rail_range_valid(const pc_shmoo_axis_t *axis)
 {
     const ddr_voltage_rail_t *rail = &ddr_voltage_rails[axis->field];
-    if (axis->max > rail->max_mv ||
-        ddr_voltage_code(axis->field, (uint16_t)axis->min) < 0) return 0;
+    if (axis->max > rail->max_mv || ddr_voltage_code(axis->field, (uint16_t)axis->min) < 0) return 0;
     /* max是上限。只有生成第二个坐标时，step才会施加到TPS。 */
     return axis->step > axis->max - axis->min || axis->step % rail->step_mv == 0U;
 }
 
 /* Y轴只用上下限。把命中的连续表项转换为步长1的索引区间，复用逐点遍历。 */
-static const char *select_frequencies(int64_t low, int64_t high, pc_shmoo_axis_t *axis)
+static business_error_t select_frequencies(int64_t low, int64_t high, pc_shmoo_axis_t *axis)
 {
     unsigned first = 0U, last = 0U;
     if (low == -1) {
-        if (high != -1) return "invalidArgument";
+        if (high != -1) return BUSINESS_INVALID_ARGUMENT;
     } else {
         for (unsigned i = 1U; i < sizeof(s_frequencies) / sizeof(s_frequencies[0]); ++i) {
             if (s_frequencies[i] < low || s_frequencies[i] > high) continue;
             if (!first) first = i;
             last = i;
         }
-        if (!first) return "invalidArgument";
-        if (!B1_RK_FREQ_ENABLE) return "notSupported";
+        if (!first) return BUSINESS_INVALID_ARGUMENT;
+        if (!B1_RK_FREQ_ENABLE) return BUSINESS_NOT_SUPPORTED;
     }
     *axis = (pc_shmoo_axis_t){.field = SHMOO_FIELD_FREQ, .min = first, .max = last,
                               .step = 1U, .current = first};
-    return NULL;
+    return BUSINESS_OK;
 }
 
-static const char *parse_axis(const cJSON *object, unsigned index, pc_shmoo_axis_t *axis)
+static business_error_t parse_axis(const cJSON *object, unsigned index, pc_shmoo_axis_t *axis)
 {
-    if (!cJSON_IsObject(object)) return "invalidArgument";
+    if (!cJSON_IsObject(object)) return BUSINESS_INVALID_ARGUMENT;
     int field = axis_field(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(object, "type")));
     int64_t low, high, step;
-    if (field < 0 || !read_axis_value(object, "min", &low) ||
-        !read_axis_value(object, "max", &high) || low > high) return "invalidArgument";
+    if (field < 0 || !read_axis_value(object, "min", &low) || !read_axis_value(object, "max", &high) || low > high)
+        return BUSINESS_INVALID_ARGUMENT;
     if (index == 1U) {
-        if (field != SHMOO_FIELD_FREQ) return "invalidArgument";
+        if (field != SHMOO_FIELD_FREQ) return BUSINESS_INVALID_ARGUMENT;
         return select_frequencies(low, high, axis);
     }
-    if (low < 0 || !read_axis_value(object, "step", &step) || step <= 0) return "invalidArgument";
+    if (low < 0 || !read_axis_value(object, "step", &step) || step <= 0) return BUSINESS_INVALID_ARGUMENT;
     *axis = (pc_shmoo_axis_t){.field = (uint8_t)field, .min = (uint64_t)low, .max = (uint64_t)high,
                               .step = (uint64_t)step, .current = (uint64_t)low};
-    if (index == 0U)
-        return field < DDR_RAIL_COUNT && rail_range_valid(axis) ? NULL : "invalidArgument";
-    if (field < DDR_RAIL_COUNT || field == SHMOO_FIELD_FREQ || high > UINT32_MAX)
-        return "invalidArgument";
-    return B1_RK_TIMING_ENABLE ? NULL : "notSupported";
+    if (index == 0U) return field < DDR_RAIL_COUNT && rail_range_valid(axis) ? BUSINESS_OK : BUSINESS_INVALID_ARGUMENT;
+    if (field < DDR_RAIL_COUNT || field == SHMOO_FIELD_FREQ || high > UINT32_MAX) return BUSINESS_INVALID_ARGUMENT;
+    return B1_RK_TIMING_ENABLE ? BUSINESS_OK : BUSINESS_NOT_SUPPORTED;
 }
 
-const char *pc_shmoo_parse(const cJSON *root, pc_shmoo_plan_t *plan)
+business_error_t pc_shmoo_parse(const cJSON *root, pc_shmoo_plan_t *plan)
 {
-    if (!plan || !cJSON_IsObject(root)) return "invalidArgument";
+    if (!plan || !cJSON_IsObject(root)) return BUSINESS_INVALID_ARGUMENT;
     const cJSON *memory = cJSON_GetObjectItemCaseSensitive(root, "memoryType");
     const char *type = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "algorithmType"));
     const char *name = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "algorithmName"));
-    if (!type || !name) return "invalidArgument";
+    if (!type || !name) return BUSINESS_INVALID_ARGUMENT;
     const rk_command_descriptor_t *algorithm = rk_command_find_by_name(name);
-    if (strcmp(type, "functional") != 0 || !algorithm ||
-        algorithm->category != RK_COMMAND_CATEGORY_FUNCTIONAL) return "notSupported";
+    if (strcmp(type, "functional") != 0 || !algorithm || algorithm->category != RK_COMMAND_CATEGORY_FUNCTIONAL)
+        return BUSINESS_NOT_SUPPORTED;
 
     const cJSON *axes = cJSON_GetObjectItemCaseSensitive(root, "shmoo");
-    if (!cJSON_IsObject(axes)) return "invalidArgument";
+    if (!cJSON_IsObject(axes)) return BUSINESS_INVALID_ARGUMENT;
     pc_shmoo_plan_t parsed = {.algorithm = algorithm, .memory_type = DDR_MEMORY_LPDDR4X};
     if (memory) {
         const char *memory_name = cJSON_GetStringValue(memory);
-        if (!memory_name) return "invalidArgument";
+        if (!memory_name) return BUSINESS_INVALID_ARGUMENT;
         if (strcmp(memory_name, "LPDDR4") == 0) parsed.memory_type = DDR_MEMORY_LPDDR4;
-        else if (strcmp(memory_name, "LPDDR4X") != 0) return "invalidArgument";
+        else if (strcmp(memory_name, "LPDDR4X") != 0) return BUSINESS_INVALID_ARGUMENT;
     }
     parsed.axis_count = cJSON_GetObjectItemCaseSensitive(axes, "z") ? PC_SHMOO_MAX_AXES : PC_SHMOO_MIN_AXES;
     for (unsigned i = 0U; i < parsed.axis_count; ++i) {
-        const char *error = parse_axis(cJSON_GetObjectItemCaseSensitive(axes, s_axes[i]), i, &parsed.axes[i]);
+        business_error_t error = parse_axis(cJSON_GetObjectItemCaseSensitive(axes, s_axes[i]), i, &parsed.axes[i]);
         if (error) return error;
     }
     *plan = parsed;
-    return NULL;
+    return BUSINESS_OK;
 }
 
 int64_t pc_shmoo_axis_value(const pc_shmoo_axis_t *axis)

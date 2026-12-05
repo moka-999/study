@@ -5,7 +5,7 @@
 #include "b2_task.h"
 #include "FreeRTOS.h"
 #include "queue.h"
-#include "pc_test_service.h"
+#include "test_execution.h"
 #include "pc_power_service.h"
 #include "b2_board.h"
 #include "network_config.h"

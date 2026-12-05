@@ -1,3 +1,4 @@
+#include "pc_result_delivery.h"
 #include "support/pc_business_fixture.h"
 #include "pc_site_control.h"
 #include "board_network_config.h"
@@ -192,7 +193,7 @@ void test_main(void)
     number_is(cJSON_GetArrayItem(dies, 1), "testStatus", 0U);
     cJSON_Delete(body);
     pc_dispatch_response_sent(response.command_id);
-    CHECK(pc_dispatch_result_pending()); /* Peer has not acknowledged this result yet. */
+    CHECK(pc_result_pending()); /* Peer has not acknowledged this result yet. */
 
     /* IDD在途关站丢弃尚未交付结果。下电途中开站只记住最新显示，不能提前就绪。 */
     char *para = para_json("parametric", "idd_2NS", 7U);
@@ -209,7 +210,7 @@ void test_main(void)
     } else {
         site_request(close_zero, "accepted", NULL);
     }
-    CHECK(!pc_dispatch_result_pending()); /* Accepted site close cancels the old result. */
+    CHECK(!pc_result_pending()); /* Accepted site close cancels the old result. */
     CHECK(!rk_ddr_capacity_snapshot().round_active && !rk_ddr_capacity_snapshot().has_completed);
     site_request(OPEN_FIRST, "accepted", NULL);
     check_disabled_commands();

@@ -153,7 +153,7 @@ void pc_trace_power_phase(const pc_power_diagnostic_t *d)
     if (!log_console_mcu_selected()) return;
     char line[LOG_CONSOLE_RECORD_SIZE];
     int length = snprintf(line, sizeof(line), "[power] action=%u phase=%s ms=%lu error=%s at=%s\r\n",
-        (unsigned)d->action, phases[d->phase], (unsigned long)d->phase_since_ms,
-        d->error ? d->error : "none", phases[d->failed_phase]);
+                          (unsigned)d->action, phases[d->phase], (unsigned long)d->phase_since_ms,
+                          d->error ? business_error_name(d->error) : "none", phases[d->failed_phase]);
     if (length > 0 && (size_t)length < sizeof(line)) log_console_write_record(line, (size_t)length);
 }

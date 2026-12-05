@@ -10,7 +10,8 @@ def main():
     with tempfile.TemporaryDirectory() as build:
         binary = Path(build) / ("test.exe" if os.name == "nt" else "test")
         subprocess.run(["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-                        "-IBSP/Flash", "-IHAL_Drv", "tests/test_boot_ip_record.c",
+                        "-IBSP/Flash", "-IHAL_Drv", "-Iboot", "-ICore/Inc",
+                        "tests/test_boot_ip_record.c", "boot/boot_fru.c",
                         "BSP/Flash/flash_layout.c", "-o", str(binary)], cwd=root, check=True)
         subprocess.run([str(binary)], check=True, timeout=30)
 

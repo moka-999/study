@@ -342,11 +342,7 @@ static void process_request(void)
     memset(&s_pending, 0, sizeof(s_pending));
     s_pending.request = request;
     // 检查请求的算法号是否有效，以及超时时间是否合理
-    uint64_t ticks = (uint64_t)request.timeout_ms * configTICK_RATE_HZ / 1000U;
-    int timing = rk_is_timing_command(request.command_id);
-    if ((!timing && rk_command_find_by_id(request.command_id) == NULL) ||
-        (timing ? request.timeout_ms != 0U : request.parameter_value != 0U) ||
-        (request.timeout_ms != 0U && (ticks == 0U || ticks > INT32_MAX))) {
+    if (!rk_link_request_valid(&request)) {
         finish_request(RK_RESPONSE_INVALID);
         return;
     }
@@ -364,6 +360,7 @@ static void process_request(void)
         return;
     }
     uint8_t wire[TLV_TIMING_FRAME_SIZE];
+    int timing = rk_is_timing_command(request.command_id);
     int length = timing ? tlv_pack_timing(request.command_id, request.parameter_value,
                                         s_pending.sequence, wire, sizeof(wire)) :
                          tlv_pack_cmd(request.command_id, NULL, 0U,

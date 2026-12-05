@@ -1,4 +1,5 @@
 #include "idd_stats.h"
+#include "hal_if.h"
 #include <limits.h>
 #include <string.h>
 

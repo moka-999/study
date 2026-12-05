@@ -26,6 +26,7 @@
 #ifndef __DDR_POWER_H
 #define __DDR_POWER_H
 #include "ddr_voltage.h"
+#include "b1_ddr_config.h"
 
 #define DDR_RAIL_MASK_VDD1  (1u << 0)
 #define DDR_RAIL_MASK_VDD2  (1u << 1)

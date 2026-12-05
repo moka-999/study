@@ -2,7 +2,7 @@
 #ifndef IDD_STATS_H
 #define IDD_STATS_H
 
-#include "memory_monitor.h"
+#include "memory_sample.h"
 
 typedef enum {
     IDD_STATS_IDLE = 0,

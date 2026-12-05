@@ -155,15 +155,18 @@ void rk_link_ready_note_rx(const tlv_frame_t *frame)
     if (first) rk_trace_ready(frame->sequence, queried);
 }
 
+int rk_link_request_valid(const rk_request_t *request)
+{
+    if (!request) return 0;
+    if (rk_is_timing_command(request->command_id)) return request->timeout_ms == 0U;
+    if (request->parameter_value != 0U || !rk_command_find_by_id(request->command_id)) return 0;
+    uint64_t ticks = (uint64_t)request->timeout_ms * configTICK_RATE_HZ / 1000U;
+    return request->timeout_ms == 0U || (ticks != 0U && ticks <= INT32_MAX);
+}
+
 int rk_link_request(const rk_request_t *request)
 {
-    if (request == NULL || rkRequestQueue == NULL || rkResponseQueue == NULL ||
-        (!rk_is_timing_command(request->command_id) &&
-         rk_command_find_by_id(request->command_id) == NULL)) return -1;
-    if (rk_is_timing_command(request->command_id) ? request->timeout_ms != 0U :
-        request->parameter_value != 0U) return -1;
-    uint64_t ticks = (uint64_t)request->timeout_ms * configTICK_RATE_HZ / 1000U;
-    if (request->timeout_ms != 0U && (ticks == 0U || ticks > INT32_MAX)) return -1;
+    if (!rkRequestQueue || !rkResponseQueue || !rk_link_request_valid(request)) return -1;
 #if defined(B1_RK_UART)
     if (pwr_ctrl_get_state() != PWR_CTRL_STATE_ON) return -1;
 #endif

@@ -1,0 +1,44 @@
+name: First-party C formatting
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  changed-lines:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install clang-format==18.1.8
+      - name: Check changed first-party C and header lines
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BASE: ${{ github.event.before }}
+          NEW_BRANCH: ${{ github.event.created }}
+          BRANCH: ${{ github.ref_name }}
+          FIRST_PUSHED: ${{ github.event.commits[0].id }}
+        run: |
+          if [ -n "$PR_BASE" ]; then
+            base=$(git merge-base "$PR_BASE" HEAD)
+          elif git rev-parse --quiet --verify "$PUSH_BASE^{commit}" >/dev/null; then
+            base=$PUSH_BASE
+          elif [ "$NEW_BRANCH" = true ]; then
+            # This firmware's integration branch is app-b1. A created ref has no before SHA,
+            # and its push payload can omit older commits. Check the entire topic diff.
+            if [ "$BRANCH" != app-b1 ] && base=$(git merge-base origin/app-b1 HEAD); then
+              :
+            elif [ -n "$FIRST_PUSHED" ] && git rev-parse --verify "$FIRST_PUSHED^" >/dev/null 2>&1; then
+              base=$(git rev-parse "$FIRST_PUSHED^")
+            else
+              base=$(git hash-object -w -t tree /dev/null)
+            fi
+          else
+            git fetch --no-tags origin "$PUSH_BASE"
+            base=$PUSH_BASE
+          fi
+          python tools/check_c_format.py "$base"

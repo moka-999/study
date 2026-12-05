@@ -1,4 +1,4 @@
-#include "pc_protocol.h"
+#include "pc_response.h"
 #include "cJSON.h"
 
 #include <string.h>
@@ -45,6 +45,17 @@ int pc_protocol_build_response(uint16_t response_command_id,
     memcpy(&output[PC_PROTOCOL_HEADER_SIZE], json, json_length);
     *output_length = length;
     return 0;
+}
+
+/* 复用统一组帧入口，确保所有MCU发送帧固定ServiceID=0并使用本端Seq。 */
+pc_dispatch_result_t pc_response_pack(uint16_t response_command_id, uint32_t mcu_tx_sequence, const uint8_t *json,
+                                      uint32_t json_length, pc_dispatch_response_t *response)
+{
+    response->command_id = response_command_id;
+    return pc_protocol_build_response(response_command_id, mcu_tx_sequence, json, json_length, response->data,
+                                      sizeof(response->data), &response->length) == 0
+               ? PC_DISPATCH_RESPONSE_READY
+               : PC_DISPATCH_ERROR;
 }
 
 void pc_json_configure_allocator(void *(*allocate)(size_t),

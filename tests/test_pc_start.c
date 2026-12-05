@@ -1,9 +1,12 @@
 /* 在QEMU执行正式0103解析、分发和组帧；硬件入口一旦被调用立即判失败。 */
 #include "pc_dispatch.h"
+#include "pc_result_delivery.h"
+#include "pac1934.h"
 #include "pc_command_response.h"
 #include "pc_test_message.h"
 #include "pc_tester_info.h"
 #include "pc_test_service.h"
+#include "test_execution.h"
 #include "pc_power_service.h"
 #include "pc_site_control.h"
 #include "handoff_mcu.h"
@@ -11,6 +14,7 @@
 #include "b1_maintenance.h"
 #include "log_console.h"
 #include "monitor_task.h"
+#include "pac1934.h"
 #include "result_led.h"
 #include <math.h>
 #include <stddef.h>
@@ -20,7 +24,10 @@
 #define S1(x) #x
 #define S(x) S1(x)
 #define CHECK(c) do { if (!(c)) fail("FAIL " S(__LINE__) ": " #c "\n"); } while (0)
-#define VALID_JSON "{\"algorithmType\":\"functional\",\"algorithmName\":\"gtest-rand\",\"TimingParameters\":{},\"algorithmIndex\":1,\"power\":{\"memoryType\":\"LPDDR4X\",\"vdd1\":\"1800\",\"vdd2\":\"1100\",\"vddq\":\"600\"},\"reboot\":true,\"bootMode\":\"emmc\"}"
+#define VALID_JSON                                                                                                     \
+    "{\"algorithmType\":\"functional\",\"algorithmName\":\"gtest-rand\",\"TimingParameters\":{},\"algorithmIndex\":1," \
+    "\"power\":{\"memoryType\":\"LPDDR4X\",\"vdd1\":\"1800\",\"vdd2\":\"1100\",\"vddq\":\"600\"},\"reboot\":true,"     \
+    "\"bootMode\":\"emmc\"}"
 static int maintenance_active;
 static unsigned start_calls;
 static uint32_t last_index;
@@ -29,11 +36,9 @@ static int testing_boot;
 static unsigned boot_writes;
 static unsigned power_invalidations;
 static boot_mode_t last_boot;
-static const char *const expected_boot_names[] = {
-    "usbMaskrom", "sdCard", "emmc", "fspiM0", "fspiM1", "fspiM2", "emmcSd"
-};
-_Static_assert(sizeof(expected_boot_names) / sizeof(expected_boot_names[0]) == BOOT_MODE_COUNT,
-               "Boot wire contract");
+static const char *const expected_boot_names[] = {"usbMaskrom", "sdCard", "emmc",  "fspiM0",
+                                                  "fspiM1",     "fspiM2", "emmcSd"};
+_Static_assert(sizeof(expected_boot_names) / sizeof(expected_boot_names[0]) == BOOT_MODE_COUNT, "Boot wire contract");
 
 /* 离线测试使用newlib有界堆；正式固件仍使用FreeRTOS堆。 */
 void *_sbrk(ptrdiff_t increment)
@@ -62,15 +67,33 @@ static _Noreturn void finish(uint32_t code)
 static _Noreturn void fail(const char *text) { message(text); finish(1U); }
 void test_abort(void) { fail("FAIL CPU exception\n"); }
 /* These fixtures expose admission state; no real peripherals run on the MPS2. */
-int b1_maintenance_active(void) { return maintenance_active; }
-int pc_test_service_busy(void) { return 0; }
-int pc_power_service_busy(void) { return 0; }
-int pc_site_enabled(void) { return 1; }
-int handoff_mcu_busy(void) { return 0; }
-int rk_task_set_pending(void) { return 0; }
+int b1_maintenance_active(void)
+{
+    return maintenance_active;
+}
+int pc_test_service_busy(void)
+{
+    return 0;
+}
+int pc_power_service_busy(void)
+{
+    return 0;
+}
+int pc_site_enabled(void)
+{
+    return 1;
+}
+int handoff_mcu_busy(void)
+{
+    return 0;
+}
+int rk_task_set_pending(void)
+{
+    return 0;
+}
 
-pc_dispatch_result_t pc_test_service_start(uint16_t command, const pc_test_start_view_t *start,
-                                           uint32_t sequence, pc_dispatch_response_t *response)
+pc_dispatch_result_t pc_test_service_start(uint16_t command, const pc_test_start_view_t *start, uint32_t sequence,
+                                           pc_dispatch_response_t *response)
 {
     CHECK(command == PC_COMMAND_START_TEST && sequence == 17U && response);
     last_index = start->algorithm_index;
@@ -132,22 +155,59 @@ void pc_power_service_invalidate(void)
     ++power_invalidations;
 }
 void log_console_complete_power_request(const char *error)
-{ (void)error; fail("FAIL console reply\n"); }
-const char *pc_test_service_stop(void) { fail("FAIL stop request\n"); }
+{
+    (void)error;
+    fail("FAIL console reply\n");
+}
+business_error_t pc_test_service_stop(void)
+{
+    fail("FAIL stop request\n");
+}
 int handoff_mcu_power_allowed(int off)
-{ (void)off; fail("FAIL network handoff\n"); }
-const char *pc_power_service_start(pc_power_action_t action, const pc_power_target_t *target, uint8_t reboot)
-{ (void)action; (void)target; (void)reboot; fail("FAIL power orchestration\n"); }
-const char *pc_site_configure(const pc_site_config_t *config, int *deferred)
-{ (void)config; (void)deferred; fail("FAIL site configure\n"); }
+{
+    (void)off;
+    fail("FAIL network handoff\n");
+}
+business_error_t pc_power_service_start(pc_power_action_t action, const pc_power_target_t *target, uint8_t reboot)
+{
+    (void)action;
+    (void)target;
+    (void)reboot;
+    fail("FAIL power orchestration\n");
+}
+business_error_t pc_site_configure(const pc_site_config_t *config, int *deferred)
+{
+    (void)config;
+    (void)deferred;
+    fail("FAIL site configure\n");
+}
 pc_dispatch_result_t pc_test_shmoo_start(const cJSON *root, uint32_t seq, pc_dispatch_response_t *out)
-{ (void)root; (void)seq; (void)out; fail("FAIL Shmoo start\n"); }
+{
+    (void)root;
+    (void)seq;
+    (void)out;
+    fail("FAIL Shmoo start\n");
+}
 pc_dispatch_result_t pc_test_slt_start(const pc_test_start_view_t *view, uint32_t seq, pc_dispatch_response_t *out)
-{ (void)view; (void)seq; (void)out; fail("FAIL SLT start\n"); }
+{
+    (void)view;
+    (void)seq;
+    (void)out;
+    fail("FAIL SLT start\n");
+}
 pc_dispatch_result_t pc_test_round_begin(uint32_t seq, pc_dispatch_response_t *out)
-{ (void)seq; (void)out; fail("FAIL round begin\n"); }
+{
+    (void)seq;
+    (void)out;
+    fail("FAIL round begin\n");
+}
 pc_dispatch_result_t pc_test_round_end(uint32_t mask, uint32_t seq, pc_dispatch_response_t *out)
-{ (void)mask; (void)seq; (void)out; fail("FAIL round end\n"); }
+{
+    (void)mask;
+    (void)seq;
+    (void)out;
+    fail("FAIL round end\n");
+}
 
 static cJSON *base_request(void)
 {
@@ -255,9 +315,7 @@ static void test_native_power_mv(void)
 static cJSON *dispatch_body(uint16_t command, const char *json, uint16_t expected_reply)
 {
     pc_protocol_frame_t request = {
-        .command_id = command, .sequence = 99U, .json = (const uint8_t *)json,
-        .json_length = (uint32_t)strlen(json)
-    };
+        .command_id = command, .sequence = 99U, .json = (const uint8_t *)json, .json_length = (uint32_t)strlen(json)};
     pc_dispatch_response_t response;
     CHECK(pc_dispatch_handle(&request, 0x12345678U, &response) == PC_DISPATCH_RESPONSE_READY);
     CHECK(response.command_id == expected_reply && response.length > PC_PROTOCOL_HEADER_SIZE);
@@ -269,8 +327,7 @@ static cJSON *dispatch_body(uint16_t command, const char *json, uint16_t expecte
     CHECK(((p[10] << 8) | p[11]) == expected_reply &&
           memcmp(p + 12, sequence_reserved, sizeof(sequence_reserved)) == 0);
     cJSON *body = NULL;
-    CHECK(pc_json_parse_object(response.data + PC_PROTOCOL_HEADER_SIZE,
-                               response.length - PC_PROTOCOL_HEADER_SIZE,
+    CHECK(pc_json_parse_object(response.data + PC_PROTOCOL_HEADER_SIZE, response.length - PC_PROTOCOL_HEADER_SIZE,
                                &body, NULL) == PC_JSON_OK);
     return body;
 }
@@ -288,12 +345,15 @@ static void test_boot_mode_names(void)
         snprintf(json, sizeof(json), "{\"bootMode\":\"%s\"}", expected_boot_names[i]);
         cJSON *set = dispatch_body(PC_COMMAND_SET_BOOT_MODE, json, PC_COMMAND_COMMAND_RESP);
         CHECK(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(set, "status")), "completed") == 0);
-        CHECK(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(set, "requestCommandId")) == PC_COMMAND_SET_BOOT_MODE);
-        CHECK(!cJSON_GetObjectItemCaseSensitive(set, "algorithmIndex") && !cJSON_GetObjectItemCaseSensitive(set, "errorCode"));
+        CHECK(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(set, "requestCommandId")) ==
+              PC_COMMAND_SET_BOOT_MODE);
+        CHECK(!cJSON_GetObjectItemCaseSensitive(set, "algorithmIndex") &&
+              !cJSON_GetObjectItemCaseSensitive(set, "errorCode"));
         CHECK(boot_writes == i + 1U && power_invalidations == i + 1U && last_boot == parsed);
         cJSON_Delete(set);
         cJSON *query = dispatch_body(PC_COMMAND_QUERY_BOOT_MODE, "{}", PC_COMMAND_BOOT_MODE_RESP);
-        CHECK(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(query, "bootMode")), expected_boot_names[i]) == 0);
+        CHECK(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(query, "bootMode")),
+                     expected_boot_names[i]) == 0);
         CHECK(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(query, "targetMv")) == 1234);
         cJSON_Delete(query);
     }
@@ -305,13 +365,15 @@ static void test_boot_mode_names(void)
     const char *const invalid[] = {"{}", "{\"bootMode\":null}", "{\"bootMode\":1}", "{\"bootMode\":\"EMMC\"}"};
     for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
         cJSON *body = dispatch_body(PC_COMMAND_SET_BOOT_MODE, invalid[i], PC_COMMAND_COMMAND_RESP);
-        CHECK(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(body, "errorCode")), "invalidArgument") == 0);
+        CHECK(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(body, "errorCode")), "invalidArgument") ==
+              0);
         cJSON_Delete(body);
     }
     CHECK(boot_writes == BOOT_MODE_COUNT && power_invalidations == BOOT_MODE_COUNT);
     last_boot = BOOT_MODE_COUNT;
     cJSON *bad_query = dispatch_body(PC_COMMAND_QUERY_BOOT_MODE, "{}", PC_COMMAND_COMMAND_RESP);
-    CHECK(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(bad_query, "errorCode")), "executionFailed") == 0);
+    CHECK(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(bad_query, "errorCode")), "executionFailed") ==
+          0);
     cJSON_Delete(bad_query);
     testing_boot = 0;
     message("PASS: Boot mode names and 0506/0507 dispatch round trips\n");
@@ -348,11 +410,11 @@ static void test_command_reply(void)
 
     const uint32_t stale_index = UINT32_MAX;
     pc_dispatch_response_t shmoo;
-    CHECK(pc_command_reply(PC_COMMAND_SHMOO_START, 1U, "failed", "txFailed", &stale_index, &shmoo)
-          == PC_DISPATCH_RESPONSE_READY);
+    CHECK(pc_command_reply(PC_COMMAND_SHMOO_START, 1U, "failed", "txFailed", &stale_index, &shmoo) ==
+          PC_DISPATCH_RESPONSE_READY);
     cJSON *failure = NULL;
-    CHECK(pc_json_parse_object(shmoo.data + PC_PROTOCOL_HEADER_SIZE, shmoo.length - PC_PROTOCOL_HEADER_SIZE,
-                               &failure, NULL) == PC_JSON_OK);
+    CHECK(pc_json_parse_object(shmoo.data + PC_PROTOCOL_HEADER_SIZE, shmoo.length - PC_PROTOCOL_HEADER_SIZE, &failure,
+                               NULL) == PC_JSON_OK);
     CHECK(!cJSON_GetObjectItemCaseSensitive(failure, "algorithmIndex"));
     cJSON_Delete(failure);
     pc_command_result_t result = {.request_command = PC_COMMAND_POWER_ON, .status = "accepted"};
@@ -370,8 +432,82 @@ static void test_command_reply(void)
 
 extern int test_ddr_voltage(void);
 
+static void test_result_delivery(void)
+{
+    static const uint8_t snapshot[] = "{\"testStatus\":1,\"voltageMv\":null}";
+    const uint16_t reports[] = {PC_COMMAND_TEST_RESULT_REPORT, PC_COMMAND_PARA_RESULT};
+    pc_dispatch_response_t frame = {0}, replay;
+    for (size_t i = 0; i < sizeof(reports) / sizeof(reports[0]); ++i) {
+        frame.command_id = reports[i];
+        frame.result_index = 37U;
+        CHECK(pc_protocol_build_response(reports[i], UINT32_MAX, snapshot, sizeof(snapshot) - 1, frame.data,
+                                         sizeof(frame.data), &frame.length) == 0);
+        pc_result_capture(&frame);
+        CHECK(pc_result_pending() && pc_result_replay(11U, &replay) == PC_DISPATCH_NO_RESPONSE);
+        pc_result_acked(); /* A stale ACK before the whole report enters TCP is insufficient. */
+        CHECK(pc_result_pending());
+        memset(frame.data, 0xAA, sizeof(frame.data));
+        frame.result_index = 99U;
+        pc_result_capture(&frame);
+        pc_result_disconnected(); /* Partial send: no "sent" event. */
+        CHECK(pc_result_replay(1U, &replay) == PC_DISPATCH_RESPONSE_READY);
+        pc_result_sent(PC_COMMAND_COMMAND_RESP);
+        pc_result_acked();
+        CHECK(pc_result_pending());
+        pc_result_disconnected(); /* Replay itself may be interrupted again. */
+        CHECK(pc_result_replay(0U, &replay) == PC_DISPATCH_RESPONSE_READY);
+        CHECK(replay.command_id == reports[i] && replay.result_index == 37U);
+        CHECK(replay.length == PC_PROTOCOL_HEADER_SIZE + sizeof(snapshot) - 1);
+        CHECK(replay.data[12] == 0 && replay.data[13] == 0 && replay.data[14] == 0 && replay.data[15] == 0);
+        CHECK(memcmp(replay.data + PC_PROTOCOL_HEADER_SIZE, snapshot, sizeof(snapshot) - 1) == 0);
+        pc_result_sent(reports[i]);
+        CHECK(pc_result_replay(2U, &replay) == PC_DISPATCH_NO_RESPONSE);
+        pc_result_acked();
+        pc_result_disconnected();
+        CHECK(!pc_result_pending() && pc_result_replay(1U, &replay) == PC_DISPATCH_NO_RESPONSE);
+    }
+    pc_result_capture(&replay);
+    pc_result_cancel();
+    pc_result_disconnected();
+    CHECK(!pc_result_pending());
+    const uint16_t session_owned[] = {PC_COMMAND_COMMAND_RESP, PC_COMMAND_CHIP_INFO, PC_COMMAND_SHMOO_RESULT};
+    for (size_t i = 0; i < sizeof(session_owned) / sizeof(session_owned[0]); ++i) {
+        frame.command_id = session_owned[i];
+        pc_result_capture(&frame);
+        CHECK(!pc_result_pending());
+    }
+    message("PASS: FUNC/PARA delivery preserves the frozen result through partial sends, reconnects and ACK\n");
+}
+
+static void test_business_error_names(void)
+{
+    static const struct {
+        business_error_t error;
+        const char *name;
+    } cases[] = {{BUSINESS_BUSY, "busy"},
+                 {BUSINESS_TIMEOUT, "timeout"},
+                 {BUSINESS_INVALID_ARGUMENT, "invalidArgument"},
+                 {BUSINESS_INVALID_STATE, "invalidState"},
+                 {BUSINESS_NOT_SUPPORTED, "notSupported"},
+                 {BUSINESS_NOT_READY, "notReady"},
+                 {BUSINESS_NOT_CONFIGURED, "notConfigured"},
+                 {BUSINESS_EXECUTION_FAILED, "executionFailed"},
+                 {BUSINESS_FLASH_ERROR, "flashError"},
+                 {BUSINESS_POWER_OFF, "powerOff"},
+                 {BUSINESS_TX_FAILED, "txFailed"},
+                 {BUSINESS_SITE_DISABLED, "siteDisabled"},
+                 {BUSINESS_CANCELLED, "cancelled"}};
+    CHECK(!business_error_name(BUSINESS_OK));
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const char *name = business_error_name(cases[i].error);
+        CHECK(name && strcmp(name, cases[i].name) == 0);
+    }
+}
+
 void test_main(void)
 {
+    test_business_error_names();
+    test_result_delivery();
     int failed_line = test_ddr_voltage();
     if (failed_line) {
         char text[64];
@@ -382,7 +518,8 @@ void test_main(void)
     test_boot_mode_names();
     test_command_reply();
     test_native_power_mv();
-    const char *const required[] = {"algorithmType", "algorithmName", "algorithmIndex", "power", "reboot", "bootMode", "TimingParameters"};
+    const char *const required[] = {"algorithmType", "algorithmName", "algorithmIndex",  "power",
+                                    "reboot",        "bootMode",      "TimingParameters"};
     const char *const power_keys[] = {"memoryType", "vdd1", "vdd2", "vddq"};
     cJSON *root = base_request();
     pc_test_start_view_t view;
@@ -405,7 +542,7 @@ void test_main(void)
         CHECK(pc_test_start_parse(root, &view) == PC_TEST_JSON_OK && view.target_mv[2] == 1100U && view.reboot == 0U);
         check_request(root, NULL, 1, i == 0U ? 0U : UINT32_MAX);
     }
-    for (size_t i = 0U; i < sizeof(required)/sizeof(required[0]); i++) {
+    for (size_t i = 0U; i < sizeof(required) / sizeof(required[0]); i++) {
         root = base_request();
         cJSON_DeleteItemFromObjectCaseSensitive(root, required[i]);
         check_request(root, "invalidArgument", i != 2U, 1U);

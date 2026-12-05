@@ -14,9 +14,14 @@ def main():
     parser.add_argument("--all-configs", action="store_true")
     args = parser.parse_args()
     modules = """
+    App/tasks/common/business_error.c
+    App/protocol/pc/pc_device_commands.c
+    App/protocol/pc/pc_session.c App/protocol/pc/pc_power_reply.c App/protocol/pc/pc_result_delivery.c App/tasks/console/console_test_commands.c
     App/protocol/pc/pc_dispatch.c App/protocol/pc/pc_protocol.c App/protocol/pc/pc_command_response.c
     App/protocol/pc/pc_request_fields.c
     App/protocol/pc/pc_request_schema.c App/protocol/pc/pc_test_message.c App/protocol/pc/pc_test_service.c
+    App/protocol/pc/pc_test_adapter.c
+    Core/Src/b1_power_board.c Core/Src/b1_test_board.c
     App/protocol/pc/pc_site_control.c App/protocol/pc/pc_power_service.c App/protocol/pc/pc_shmoo.c
     App/tasks/rk/rk_link.c App/protocol/rk/frame.c App/protocol/common/crc.c HAL_Drv/ddr_power.c
     HAL_Drv/ddr_voltage.c BSP/TPS62868/tps62868.c

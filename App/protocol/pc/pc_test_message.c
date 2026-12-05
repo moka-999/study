@@ -5,11 +5,9 @@
 #include <string.h>
 
 static const char *const s_boot_modes[] = {
-    [BOOT_MODE_USB_MASKROM] = "usbMaskrom", [BOOT_MODE_SD_CARD] = "sdCard",
-    [BOOT_MODE_EMMC] = "emmc", [BOOT_MODE_FSPI_M0] = "fspiM0",
-    [BOOT_MODE_FSPI_M1] = "fspiM1", [BOOT_MODE_FSPI_M2] = "fspiM2",
-    [BOOT_MODE_EMMC_SD] = "emmcSd"
-};
+    [BOOT_MODE_USB_MASKROM] = "usbMaskrom", [BOOT_MODE_SD_CARD] = "sdCard", [BOOT_MODE_EMMC] = "emmc",
+    [BOOT_MODE_FSPI_M0] = "fspiM0",         [BOOT_MODE_FSPI_M1] = "fspiM1", [BOOT_MODE_FSPI_M2] = "fspiM2",
+    [BOOT_MODE_EMMC_SD] = "emmcSd"};
 _Static_assert(sizeof(s_boot_modes) / sizeof(s_boot_modes[0]) == BOOT_MODE_COUNT,
                "PC Boot mode table must cover boot_mode_t");
 
@@ -172,8 +170,7 @@ pc_test_json_result_t pc_power_parse(const cJSON *root, const char **memory_type
         if (difference % step_mv != 0) return PC_TEST_JSON_ERROR_POWER_RANGE;
         candidate_steps[rail] = (int16_t)(difference / step_mv);
     }
-    if (!ddr_voltage_targets_valid(candidate_mv))
-        return PC_TEST_JSON_ERROR_POWER_RANGE;
+    if (!ddr_voltage_targets_valid(candidate_mv)) return PC_TEST_JSON_ERROR_POWER_RANGE;
     /* 三轨全部合法后才交付；这里只验证TPS编码，不操作硬件或批准安全电压。 */
     memcpy(steps, candidate_steps, sizeof(candidate_steps));
     memcpy(target_mv, candidate_mv, sizeof(candidate_mv));
@@ -291,8 +288,7 @@ static pc_test_json_result_t parse_start(const cJSON *root,
     }
     boot_mode_t mode;
     candidate.boot_mode = cJSON_GetStringValue(boot);
-    if (pc_boot_mode_parse(candidate.boot_mode, &mode) != 0)
-        return PC_TEST_JSON_ERROR_FIELDS;
+    if (pc_boot_mode_parse(candidate.boot_mode, &mode) != 0) return PC_TEST_JSON_ERROR_FIELDS;
     result = pc_power_parse(power, &candidate.memory_type, candidate.power_steps, candidate.target_mv);
     if (result != PC_TEST_JSON_OK) return result;
     *view = candidate;

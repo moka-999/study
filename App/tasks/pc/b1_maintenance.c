@@ -303,12 +303,10 @@ static int respond(int fd, const pc_protocol_frame_t *frame, uint32_t seq)
         error = transfer(root, &command, json, sizeof(json));
     cJSON_Delete(root);
     if (error) {
-        const pc_command_result_t failure = {
-            .request_command = frame->command_id, .status = "failed", .error = error
-        };
+        const pc_command_result_t failure = {.request_command = frame->command_id, .status = "failed", .error = error};
         if (pc_command_response_build(&failure, seq, wire, sizeof(wire), &size)) return -1;
-    } else if (pc_protocol_build_response(command, seq, (const uint8_t *)json, strlen(json),
-                                          wire, sizeof(wire), &size)) {
+    } else if (pc_protocol_build_response(command, seq, (const uint8_t *)json, strlen(json), wire, sizeof(wire),
+                                          &size)) {
         return -1;
     }
     uint32_t off = 0;

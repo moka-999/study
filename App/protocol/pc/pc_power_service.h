@@ -2,8 +2,9 @@
 #ifndef PC_POWER_SERVICE_H
 #define PC_POWER_SERVICE_H
 
-#include "ddr_power.h"
-#include "mcp4725.h"
+#include "business_error.h"
+#include "ddr_voltage.h"
+#include "boot_mode.h"
 
 typedef enum {
     PC_POWER_ON = 0, PC_POWER_OFF, PC_POWER_RESTART,
@@ -55,7 +56,7 @@ typedef struct pc_power_diagnostic {
     pc_power_phase_t failed_phase;
     uint32_t phase_since_ms;
     uint32_t rk_token;
-    const char *error; /* 静态错误名；NULL表示未失败，并非已经完成。 */
+    business_error_t error; /* BUSINESS_OK表示未失败，并非已经完成。 */
 } pc_power_diagnostic_t;
 
 /** 仅启动期或唯一TCP任务在空闲且电源OFF时调用；复制配置/函数指针。
@@ -64,7 +65,7 @@ typedef struct pc_power_diagnostic {
  */
 int pc_power_service_configure(const pc_power_config_t *config,
                                const pc_power_rk_adapter_t *adapter);
-/** 唯一TCP任务调用。NULL=已受理（含立即完成），否则静态业务错误名。
+/** 唯一TCP任务调用。BUSINESS_OK=已受理（含立即完成），否则为业务错误。
  * PREPARE_TEST/PREPARE_SLT必须给target；其它动作target必须NULL，受理时复制target。
  * reboot须为0/1：FUNC/PARA为1强制冷启动，为0仍在配置变化或失效时冷启动；
  * SLT无论reboot值、配置是否相同，每次都冷启动，让RK重新走服务器下载流程。
@@ -72,15 +73,14 @@ int pc_power_service_configure(const pc_power_config_t *config,
  * PREPARE_TEST等待本轮心跳超时后先下电，再交付训练失败；关电失败则交付电源错误。
  * SLT的DONE仅表示本地准备完成；其成功缓存不能当成FUNC初始化就绪。
  */
-const char *pc_power_service_start(pc_power_action_t action,
-                                  const pc_power_target_t *target, uint8_t reboot);
+business_error_t pc_power_service_start(pc_power_action_t action, const pc_power_target_t *target, uint8_t reboot);
 /* 停测、关站或整轮结束时将尚未完成的启动/重启替换为OFF，原操作应答由调用方撤销。
- * NULL表示受理，完成仍由poll/take(PC_POWER_OFF)确认；不修改板级轨间时序。 */
-const char *pc_power_service_stop(void);
+ * BUSINESS_OK表示受理，完成仍由poll/take(PC_POWER_OFF)确认；不修改板级轨间时序。 */
+business_error_t pc_power_service_stop(void);
 /** 周期推进一次，不睡眠；真实DAC/I2C仍使用已有有界同步驱动。无连接也须调用。 */
 void pc_power_service_poll(void);
-/** 仅动作匹配且DONE时返回1并消费结果；*error=NULL成功，否则业务失败。 */
-int pc_power_service_take(pc_power_action_t action, const char **error);
+/** 仅动作匹配且DONE时返回1并消费结果；*error=BUSINESS_OK成功，否则业务失败。 */
+int pc_power_service_take(pc_power_action_t action, business_error_t *error);
 int pc_power_service_busy(void);
 /** 0506/0509设置成功或硬件可能已变时调用；写入前明确拒绝须保留原标记。 */
 void pc_power_service_invalidate(void);

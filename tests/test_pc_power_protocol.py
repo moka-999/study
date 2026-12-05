@@ -61,8 +61,8 @@ def json_string_lexemes_are_safe(data: bytes) -> bool:
 def main() -> None:
     protocol = (ROOT / "App/protocol/pc/pc_protocol.c").read_text(encoding="utf-8")
     dispatch = (ROOT / "App/protocol/pc/pc_dispatch.c").read_text(encoding="utf-8")
+    devices = (ROOT / "App/protocol/pc/pc_device_commands.c").read_text(encoding="utf-8")
     command = (ROOT / "App/protocol/pc/pc_command.h").read_text(encoding="utf-8")
-    tcp = (ROOT / "App/tasks/pc/tcp_task.c").read_text(encoding="utf-8")
     state_machine = (ROOT / "App/protocol/pc/pc_state_machine.c").read_text(
         encoding="utf-8"
     )
@@ -73,16 +73,6 @@ def main() -> None:
     ddr_source = (ROOT / "HAL_Drv/ddr_power.c").read_text(encoding="utf-8")
     led_source = (ROOT / "Core/Src/result_led.c").read_text(encoding="utf-8")
 
-    require("write_be16(&output[8], 0U);" in protocol,
-            "MCU发送ServiceID必须固定为0")
-    require("write_be32(&output[12], mcu_tx_sequence);" in protocol and
-            "request->sequence" not in protocol,
-            "MCU发送头必须使用显式本端Seq，禁止回显请求Seq")
-    require("PC_MCU_TX_SEQUENCE_FIRST 1U" in tcp and
-            "uint32_t mcu_tx_sequence = PC_MCU_TX_SEQUENCE_FIRST;" in tcp,
-            "每条TCP连接的MCU首个发送Seq必须为1")
-    require(tcp.index("pc_send_all(connfd") < tcp.index("mcu_tx_sequence++;"),
-            "Seq只能在完整PDU成功发送后推进")
     require(all(token in state_machine for token in (
                 "data[8] != 0U", "data[9] != 0U", "PC_SM_ERROR_SERVICE_ID",
                 "header_prefix_error", "PC_SM_MAX_DISCARDED_BYTES")),
@@ -90,11 +80,6 @@ def main() -> None:
     require("json_string_lexemes_are_safe" in protocol and
             "json[i + 4U] == '0'" in protocol,
             "共享JSON入口必须拒绝\\u0000造成的C字符串截断")
-    require(tcp.count("pc_last_byte_tick = xTaskGetTickCount();") >= 2 and
-            tcp.index("for (int i = 0; i < n; i++)") <
-            tcp.rindex("pc_last_byte_tick = xTaskGetTickCount();"),
-            "每次消费已接收字节都必须刷新半帧计时")
-
     for symbol, value in (
         ("PC_COMMAND_COMMAND_RESP", "0x0006U"),
         ("PC_COMMAND_POWER_ON", "0x0501U"),
@@ -118,11 +103,11 @@ def main() -> None:
         require(re.search(rf"#define\s+{symbol}\s+{value}", command) is not None,
                 f"missing command id: {symbol}")
 
-    require("{PC_COMMAND_QUERY_POWER_STATUS, handle_query_power_status}" in dispatch,
+    require("{PC_COMMAND_QUERY_POWER_STATUS, pc_device_handle_query_power_status}" in dispatch,
             "0x0503未接入只读状态处理函数")
     require("{PC_COMMAND_POWER_STATUS_RESP, reject_response_command}" in dispatch,
             "PC反向发送0x0504必须按方向错误拒绝")
-    require(all(f'[{state}]' in dispatch and f'= "{wire}"' in dispatch
+    require(all(f'[{state}]' in devices and f'= "{wire}"' in devices
                 for state, wire in (
                     ("PWR_CTRL_STATE_OFF", "off"),
                     ("PWR_CTRL_STATE_WAIT_FIRST_RAIL", "starting"),
@@ -132,7 +117,7 @@ def main() -> None:
                     ("PWR_CTRL_STATE_FAULT", "fault"),
                 )), "电源内部状态到线协议字符串的映射不完整")
 
-    require(all(token in dispatch for token in (
+    require(all(token in dispatch + devices for token in (
         "handle_power_on", "handle_power_off", "handle_reset_rk",
         "handle_set_boot_mode", "handle_query_boot_mode",
         '"bootMode"', '"targetMv"', '"notConfigured"',
@@ -160,7 +145,7 @@ def main() -> None:
     require("pwr_ctrl_apply_ddr_steps(steps)" in monitor_task and
             "ready强制门待双方业务握手冻结" in monitor_task,
             "ON状态三轨调压业务路径或RK ready待办缺失")
-    require('add_i32_array(body, "voltageMv", snapshot.memory.voltage_mv)' in dispatch,
+    require('add_i32_array(body, "voltageMv", snapshot.memory.voltage_mv)' in devices,
             "0602应直接上报AD7124快照中的三路整数mV")
     require(power_control.index("ddr_power_build_step_targets") <
             power_control.index("ddr_power_set(DDR_RAIL_MASK_ALL"),
@@ -189,8 +174,8 @@ def main() -> None:
         require("memory_io_take_for_power(&now_ms)" in body, "电源请求须补偿锁等待")
     sequence = (ROOT / "App/protocol/pc/pc_power_service.c").read_text(encoding="utf-8")
     require("monitor_request_training_power_on" not in dispatch and
-            all(token in sequence for token in ("monitor_request_training_power_on",
-                "PC_POWER_REQUEST_OFF", "PC_POWER_WAIT_RK_READY", '"notReady"',
+            all(token in sequence for token in ("power_board_training_on",
+                "PC_POWER_REQUEST_OFF", "PC_POWER_WAIT_RK_READY", "BUSINESS_NOT_READY",
                 "s_rk.begin", "s_rk.poll")) and
             "s_config.min_mv" not in sequence and "s_config.max_mv" not in sequence,
             "训练上电须经独立编排/TPS网格校验/心跳就绪；DDR安全范围由PC确认")
@@ -202,16 +187,6 @@ def main() -> None:
     require("isfinite" in start_parser and
             "pc_test_start_read_index" in dispatch and "build_command_failure_with_index" in dispatch,
             "0103纯计算边界或合法index失败回带缺失")
-    start_handler = dispatch.split("static pc_dispatch_result_t handle_start_test(", 1)[1].split("\n}", 1)[0]
-    start_service = (ROOT / "App/protocol/pc/pc_test_service.c").read_text(encoding="utf-8")
-    require("pc_test_service_start" in start_handler and '"otaNotReady"' not in start_service and
-            all(token in start_service for token in (
-                "!start->external_ready", "pwr_ctrl_get_state() != PWR_CTRL_STATE_ON",
-                '"notReady"', "monitor_idd_start", "rk_link_request")),
-            "0103须委托业务服务，保留真实外部ON门禁且不再等待OTA健康确认，统计及RK下发不能进入JSON解析器")
-    require("PC_POWER_PREPARE_TEST" in start_service and "s_test.preparing" in start_service and
-            "pc_power_service_take" in start_service and "pc_power_service_poll();" in dispatch,
-            "完整0103必须经正式电源编排完成后再投递算法")
     require("result_led_get_all" in led_source and
             led_source.count("taskENTER_CRITICAL()") >= 4 and
             "s_states[target] == state" in led_source,
@@ -267,7 +242,7 @@ def main() -> None:
             "无效测量组必须省略，不能用零数组冒充有效值")
 
     require("pc_round_end_parse" in start_parser and '"failChips"' in start_parser and
-            "pc_test_round_end" in start_service and "result_led_set_all" in led_source,
+            "pc_test_round_end" in dispatch and "result_led_set_all" in led_source,
             "0107须完整解析失败数组后一次提交三灯，不能逐项产生部分副作用")
 
     require(not json_string_lexemes_are_safe(

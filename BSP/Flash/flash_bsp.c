@@ -30,12 +30,10 @@ int flash_transaction_prepare(void)
 
 int flash_transaction_begin(uint32_t timeout_ms)
 {
-    if (s_transaction_lock == NULL ||
-        xSemaphoreTake(s_transaction_lock, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) return -1;
-    if (!s_initialized) {
-        if (flash_if.init(&flash_if) != IF_OK) { flash_transaction_end(); return -1; }
-        s_initialized = 1;
-    } else if (qspi_wait_busy(timeout_ms) != IF_OK) {
+    if (!s_initialized || s_transaction_lock == NULL ||
+        xSemaphoreTake(s_transaction_lock, pdMS_TO_TICKS(timeout_ms)) != pdTRUE)
+        return -1;
+    if (qspi_wait_busy(timeout_ms) != IF_OK) {
         /* 上一次写超时后，器件仍可能正在擦除；空闲前读到的字节不能用来选择旧副本。 */
         flash_transaction_end();
         return -1;
@@ -121,7 +119,10 @@ static int page_is_erased(const uint8_t *page)
 static int flash_init(flash_if_t *flash)
 {
     (void)flash;
-    return qspi_init();
+    if (s_initialized) return IF_OK;
+    int rc = qspi_init();
+    if (rc == IF_OK) s_initialized = 1;
+    return rc;
 }
 
 /**

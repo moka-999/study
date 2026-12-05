@@ -15,7 +15,9 @@ def main():
     args = parser.parse_args()
     root = args.app_root.resolve()
     sources = [root / p for p in (
-        "tests/test_pc_start.c", "App/protocol/pc/pc_dispatch.c", "App/protocol/pc/pc_protocol.c",
+        "App/tasks/common/business_error.c", "App/protocol/pc/pc_device_commands.c",
+        "App/protocol/pc/pc_session.c", "App/protocol/pc/pc_power_reply.c", "App/protocol/pc/pc_result_delivery.c", "App/tasks/console/console_test_commands.c",
+        "tests/test_pc_start.c", "Core/Src/b1_power_board.c", "App/protocol/pc/pc_dispatch.c", "App/protocol/pc/pc_protocol.c",
         "App/protocol/pc/pc_request_fields.c", "App/protocol/pc/pc_request_schema.c",
         "App/protocol/pc/pc_test_message.c", "App/protocol/pc/pc_command_response.c",
         "App/protocol/pc/pc_shmoo.c", "App/tasks/rk/rk_link.c", "tests/test_ddr_voltage.c",

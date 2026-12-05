@@ -14,9 +14,12 @@
 
 /* 三路实例：地址按预期VSET贴装定义；启动值不等于本次训练目标。 */
 static tps62868_t _ddr[3] = {
-    /* VDD1：TPS628692A，56.2kΩ，电压倍率2。 */ { .bus = NULL, .addr = TPS62868_ADDR_VDD1, .factor_x10 = DDR_VDD1_FACTOR_X10 },
-    /* VDD2：TPS628681A，2134版原理图为86.6kΩ，电压倍率1。 */ { .bus = NULL, .addr = TPS62868_ADDR_VDD2, .factor_x10 = DDR_VDDX_FACTOR_X10 },
-    /* VDDQ：TPS628681A，15.4kΩ，电压倍率1。 */ { .bus = NULL, .addr = TPS62868_ADDR_VDDQ, .factor_x10 = DDR_VDDX_FACTOR_X10 },
+    /* VDD1：TPS628692A，56.2kΩ，电压倍率2。 */ {
+        .bus = NULL, .addr = TPS62868_ADDR_VDD1, .factor_x10 = DDR_VDD1_FACTOR_X10},
+    /* VDD2：TPS628681A，2134版原理图为86.6kΩ，电压倍率1。 */
+    {.bus = NULL, .addr = TPS62868_ADDR_VDD2, .factor_x10 = DDR_VDDX_FACTOR_X10},
+    /* VDDQ：TPS628681A，15.4kΩ，电压倍率1。 */
+    {.bus = NULL, .addr = TPS62868_ADDR_VDDQ, .factor_x10 = DDR_VDDX_FACTOR_X10},
 };
 
 static ddr_memory_type_t _memory_type = DDR_MEMORY_LPDDR4X;

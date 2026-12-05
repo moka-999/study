@@ -1,5 +1,7 @@
 /* 实际 C 记录层回归：模拟 W25 擦后写入，逐字节截断更新；不访问设备。 */
 #include "flash_layout.h"
+#include "boot_fru.h"
+#include "board_storage_config.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -8,13 +10,14 @@ static uint8_t sectors[4][FLASH_LAYOUT_SECTOR_SIZE];
 static uint32_t writes, cut_after = UINT32_MAX;
 static int fail_read_slot = -1;
 static uint32_t total_record_length;
+static uint32_t base_address = FLASH_LAYOUT_VOLTAGE_CAL_SLOT_A;
 static int damage_after_write;
 
 static int mock_read(flash_if_t *flash, uint32_t address, uint8_t *data, uint32_t length)
 {
     (void)flash;
-    assert(address >= FLASH_LAYOUT_VOLTAGE_CAL_SLOT_A);
-    unsigned slot = (address - FLASH_LAYOUT_VOLTAGE_CAL_SLOT_A) / FLASH_LAYOUT_SECTOR_SIZE;
+    assert(address >= base_address);
+    unsigned slot = (address - base_address) / FLASH_LAYOUT_SECTOR_SIZE;
     unsigned offset = address % FLASH_LAYOUT_SECTOR_SIZE;
     assert(slot < 4U && length <= FLASH_LAYOUT_SECTOR_SIZE - offset);
     if ((int)slot == fail_read_slot) return IF_ERR;
@@ -25,16 +28,75 @@ static int mock_read(flash_if_t *flash, uint32_t address, uint8_t *data, uint32_
 static int mock_write(flash_if_t *flash, uint32_t address, const uint8_t *data, uint32_t length)
 {
     (void)flash;
-    assert(address == FLASH_LAYOUT_BOOT_IP_SLOT_A || address == FLASH_LAYOUT_BOOT_IP_SLOT_B ||
+    assert(address == FLASH_LAYOUT_FRU_SLOT_A || address == FLASH_LAYOUT_FRU_SLOT_B ||
+           address == FLASH_LAYOUT_BOOT_IP_SLOT_A || address == FLASH_LAYOUT_BOOT_IP_SLOT_B ||
            address == FLASH_LAYOUT_VOLTAGE_CAL_SLOT_A || address == FLASH_LAYOUT_VOLTAGE_CAL_SLOT_B);
     assert(length <= 256U);
-    uint8_t *sector = sectors[(address - FLASH_LAYOUT_VOLTAGE_CAL_SLOT_A) / FLASH_LAYOUT_SECTOR_SIZE];
+    uint8_t *sector = sectors[(address - base_address) / FLASH_LAYOUT_SECTOR_SIZE];
     memset(sector, 0xFF, FLASH_LAYOUT_SECTOR_SIZE);
     memcpy(sector, data, length < cut_after ? length : cut_after);
     if (damage_after_write) sector[length - 1U] ^= 1U;
     total_record_length = length;
     ++writes;
     return cut_after < length ? IF_ERR : IF_OK;
+}
+
+/* 直接构造已发布的 v1 字节布局，避免测试随生产结构体偏移一起变化。 */
+static void put_legacy_fru(unsigned length, const uint8_t mac[6])
+{
+    memset(sectors, 0xff, sizeof(sectors));
+    uint8_t *payload = sectors[0] + sizeof(flash_record_header_t);
+    memset(payload, 0, length);
+    payload[0] = 1;
+    payload[2] = (uint8_t)length;
+    memcpy(payload + 4, "custom product", sizeof("custom product"));
+    unsigned serial = length == 160 ? 36 : 68;
+    memcpy(payload + serial, "legacy serial", sizeof("legacy serial"));
+    memcpy(payload + serial + 64, mac, 6);
+    if (length == 192) payload[serial + 70] = 1; /* B1 mac_valid */
+    flash_record_header_t header = {
+        .magic = FLASH_RECORD_MAGIC,
+        .format_version = FLASH_RECORD_FORMAT_VERSION,
+        .record_type = FLASH_RECORD_TYPE_FRU,
+        .generation = 41,
+        .payload_length = length,
+        .payload_crc32 = flash_crc32(payload, length),
+    };
+    memset(header.reserved, 0xff, sizeof(header.reserved));
+    header.header_crc32 = flash_crc32((const uint8_t *)&header, offsetof(flash_record_header_t, header_crc32));
+    memcpy(sectors[0], &header, sizeof(header));
+}
+
+static void test_boot_fru(flash_if_t *flash)
+{
+    const uint8_t mac[6] = {2, 1, 2, 3, 4, 5};
+    fru_info_t out;
+    base_address = FLASH_LAYOUT_FRU_SLOT_A;
+    fail_read_slot = -1;
+    memset(sectors, 0xff, sizeof(sectors));
+    assert(boot_fru_prepare(flash, mac) == 0 && fru_info_load(flash, &out, NULL) == FLASH_STORE_OK);
+    assert(strcmp(out.tester_name, TESTER_NAME) == 0 && memcmp(out.mac_address, mac, 6) == 0);
+    unsigned before = writes;
+    assert(boot_fru_prepare(flash, mac) == 0 && writes == before);
+    for (unsigned length = 160; length <= 192; length += 32) {
+        put_legacy_fru(length, mac);
+        cut_after = sizeof(flash_record_header_t) + 1;
+        assert(boot_fru_prepare(flash, NULL) != 0);
+        assert(fru_info_load_legacy_v1(flash, &out, NULL) == FLASH_STORE_OK);
+        cut_after = UINT32_MAX;
+        assert(boot_fru_prepare(flash, NULL) == 0 && fru_info_load(flash, &out, NULL) == FLASH_STORE_OK);
+        assert(out.schema_version == 2 && out.struct_size == 224);
+        assert(strcmp(out.serial_number, "legacy serial") == 0 && memcmp(out.mac_address, mac, 6) == 0);
+        assert(strcmp(out.product_name, "custom product") == 0 && strcmp(out.test_board, TESTER_BOARD_NAME) == 0);
+    }
+    flash_record_header_t header;
+    memcpy(&header, sectors[0], sizeof(header));
+    ++header.format_version;
+    header.header_crc32 = flash_crc32((const uint8_t *)&header, offsetof(flash_record_header_t, header_crc32));
+    memcpy(sectors[0], &header, sizeof(header));
+    before = writes;
+    assert(boot_fru_prepare(flash, mac) != 0 && writes == before);
+    puts("PASS: real Boot FRU defaults, 160/192 migration, torn-write retry and future format");
 }
 
 int main(void)
@@ -136,5 +198,6 @@ int main(void)
     assert(voltage_cal_record_save(&flash, 3U, partial) == FLASH_STORE_ERR_UNSUPPORTED && writes == before);
     assert(ip_crc == flash_crc32(sectors[3], FLASH_LAYOUT_SECTOR_SIZE));
     puts("PASS: W25 voltage calibration v1/v2, per-rail gains, all torn writes and future records");
+    test_boot_fru(&flash);
     return 0;
 }

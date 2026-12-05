@@ -1,5 +1,6 @@
 /* USART1与TCP调试控制台共用命令执行，各自保存输入、来源和控制回复。 */
 #include "log_console.h"
+#include "config_save.h"
 #include "b1_maintenance.h"
 #include "net_console.h"
 #include "network_config.h"
@@ -345,9 +346,8 @@ static void queue_boot_ip(console_t *console, const char *address)
     }
 }
 
-static void save_boot_ip_task(void *argument)
+static void save_boot_ip(void)
 {
-    (void)argument;
     char reply[sizeof(s_boot_ip.reply)];
     int result = network_config_save_boot_ip(s_boot_ip.address);
     if (result == 0)
@@ -357,7 +357,6 @@ static void save_boot_ip_task(void *argument)
     taskENTER_CRITICAL();
     strcpy(s_boot_ip.reply, reply);
     taskEXIT_CRITICAL();
-    vTaskDelete(NULL);
 }
 
 static void finish_command(console_t *console)
@@ -587,8 +586,7 @@ void log_console_process(void)
     }
     if (s_boot_ip.queued) {
         s_boot_ip.queued = 0U;
-        /* 默认任务独占新请求，离开临界区后才分配栈；写完由空闲任务回收。 */
-        if (xTaskCreate(save_boot_ip_task, "bootIp", 768U, NULL, tskIDLE_PRIORITY + 1U, NULL) != pdPASS) {
+        if (!config_save_submit(save_boot_ip)) {
             taskENTER_CRITICAL();
             strcpy(s_boot_ip.reply, "\r\n[bootip] save failed: no task memory\r\n");
             taskEXIT_CRITICAL();

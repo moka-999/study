@@ -1,6 +1,5 @@
 /* B1 DDR电源与采样器件的最小组合层。 */
 #include "memory_monitor.h"
-#include "board_adc_config.h"
 #include "ddr_power.h"
 #include <string.h>
 
@@ -13,26 +12,6 @@ static void voltage_scan_reset(memory_monitor_t *monitor)
     monitor->voltage_mask = 0U;
 }
 
-void memory_monitor_configure(memory_monitor_t *monitor,
-                              i2c_if_t *pac_bus, spi_if_t *adc_bus,
-                              GPIO_TypeDef *adc_cs_port, uint16_t adc_cs_pin,
-                              void (*wait_ms)(uint32_t ms))
-{
-    if (!monitor) return;
-    memset(monitor, 0, sizeof(*monitor));
-    monitor->pac.bus = pac_bus;
-    monitor->pac.addr = PAC1934_ADDR_B1;
-    monitor->pac.rsense_uohm = PAC1934_RSENSE_B1_UOHM;
-    monitor->pac.wait_ms = wait_ms;
-    monitor->adc.spi = adc_bus;
-    monitor->adc.cs_port = adc_cs_port;
-    monitor->adc.cs_pin = adc_cs_pin;
-    monitor->adc.wait_ms = wait_ms;
-    /* B1负端AIN1/3/5接AGND，启用接地输入的诊断策略。 */
-    monitor->adc.grounded_ainm = 1U;
-    monitor->adc.use_avdd_reference = BOARD_AD_USE_AVDD_REFERENCE;
-}
-
 int memory_monitor_init(memory_monitor_t *monitor)
 {
     if (!monitor) return IF_ERR;
@@ -41,7 +20,7 @@ int memory_monitor_init(memory_monitor_t *monitor)
     if (!monitor->pac_ready && monitor->pac.bus)
         monitor->pac_ready = pac1934_init(&monitor->pac,
                                           PAC1934_CH_MASK_B1_RAILS, 0U) == IF_OK;
-    if (!monitor->adc_ready && monitor->adc.spi && monitor->adc.cs_port) {
+    if (!monitor->adc_ready && monitor->adc.spi && monitor->adc.select) {
         voltage_scan_reset(monitor);
         monitor->adc_ready = ad7124_init(&monitor->adc) == IF_OK;
     }
@@ -66,9 +45,8 @@ int memory_monitor_sample(memory_monitor_t *monitor,
     memset(sample, 0, sizeof(*sample));
 
     if (monitor->adc_ready &&
-        ad7124_read_all_mv(&monitor->adc, sample->voltage_mv,
-                           MEMORY_MONITOR_RAIL_COUNT, &got, (float)BOARD_AD_REFERENCE_MV / 1000.0f,
-                           pga, bipolar) == IF_OK &&
+        ad7124_read_all_mv(&monitor->adc, sample->voltage_mv, MEMORY_MONITOR_RAIL_COUNT, &got,
+                           (float)monitor->reference_mv / 1000.0f, pga, bipolar) == IF_OK &&
         got == MEMORY_MONITOR_RAIL_COUNT) {
         sample->valid_mask |= MEMORY_MONITOR_VALID_VOLTAGE;
     }
@@ -128,7 +106,8 @@ int memory_monitor_poll_voltage(memory_monitor_t *monitor,
         result = IF_ERR;
         goto failed;
     }
-    monitor->voltage_pending_mv[channel] = ad7124_raw_to_mv((int32_t)raw, (float)BOARD_AD_REFERENCE_MV / 1000.0f, 0U, 0U);
+    monitor->voltage_pending_mv[channel] =
+        ad7124_raw_to_mv((int32_t)raw, (float)monitor->reference_mv / 1000.0f, 0U, 0U);
     monitor->voltage_mask |= (uint8_t)(1U << channel);
     if (monitor->voltage_mask != (1U << MEMORY_MONITOR_RAIL_COUNT) - 1U) return 0;
     memcpy(sample->voltage_mv, monitor->voltage_pending_mv, sizeof(sample->voltage_mv));

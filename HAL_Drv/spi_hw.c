@@ -34,6 +34,11 @@ static int spi4_send(spi_if_t *bus, uint8_t *data, uint16_t length)
            IF_OK : IF_ERR;
 }
 
+void b1_adc_select(int active)
+{
+    HAL_GPIO_WritePin(B1_SPI4_NCS_PORT, B1_SPI4_NCS_PIN, active ? GPIO_PIN_RESET : GPIO_PIN_SET);
+}
+
 /* B1 AD7124 的唯一正式 SPI 总线实例。 */
 spi_if_t spi4_if = {
     .handle = &hspi4,

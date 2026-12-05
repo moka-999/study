@@ -191,7 +191,8 @@ static void request(const char *json, uint16_t expected, const char *value)
     EXPECT(strstr(wire_json, value) != NULL);
     if (expected == PC_COMMAND_COMMAND_RESP) {
         cJSON *body = cJSON_Parse(wire_json);
-        EXPECT(body && cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(body, "requestCommandId")) == f.command_id);
+        EXPECT(body &&
+               cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(body, "requestCommandId")) == f.command_id);
         EXPECT(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(body, "status")), "failed") == 0);
         EXPECT(!cJSON_GetObjectItemCaseSensitive(body, "algorithmIndex"));
         cJSON_Delete(body);
@@ -205,7 +206,8 @@ void test_main(void)
     pc_protocol_frame_t slt = {.command_id = PC_COMMAND_SLT_START, .json = (const uint8_t *)"{}", .json_length = 2U};
     EXPECT(respond(12, &slt, 1U) == 0 && wire_command == PC_COMMAND_COMMAND_RESP);
     cJSON *failure = cJSON_Parse(wire_json);
-    EXPECT(failure && cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(failure, "requestCommandId")) == slt.command_id);
+    EXPECT(failure &&
+           cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(failure, "requestCommandId")) == slt.command_id);
     EXPECT(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(failure, "errorCode")), "notSupported") == 0);
     EXPECT(!cJSON_GetObjectItemCaseSensitive(failure, "algorithmIndex"));
     cJSON_Delete(failure);

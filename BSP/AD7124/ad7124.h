@@ -6,7 +6,7 @@
  * 硬件:
  *   阿波罗V2：SPI2 PB13/14/15；PB12与PCF INT共线，仅供隔离波形测试
  *   B1正式板: SPI4 (PE11=NSS, PE12=SCK, PE13=MISO, PE14=MOSI)
- * 移植: 换 spi_if + cs_port/cs_pin 即可
+ * 移植: 绑定 SPI、片选和等待回调
  *
  * 参考：AD7124-4数据手册Rev.E，ADI no-OS ad7124驱动。
  * ===================================================================
@@ -14,7 +14,6 @@
 #ifndef __AD7124_H
 #define __AD7124_H
 #include "hal_if.h"
-#include "main.h"
 #include <stdint.h>
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -265,10 +264,16 @@ typedef struct {
     uint8_t status, valid;
 } ad7124_cal_snapshot_t;
 
+/* 三路扫描输入由板级绑定提供，使用期覆盖设备句柄。 */
+typedef struct {
+    uint8_t positive, negative;
+} ad7124_input_t;
+#define AD7124_SCAN_CHANNELS 3U
+
 typedef struct {
     spi_if_t     *spi;           /* 借用SPI接口；需覆盖本句柄使用期。 */
-    GPIO_TypeDef *cs_port;       /* CS GPIO 端口                    */
-    uint16_t      cs_pin;        /* CS GPIO 引脚                    */
+    void (*select)(int active);  /* 非零选中器件；0释放片选。 */
+    const ad7124_input_t *inputs; /* AD7124_SCAN_CHANNELS 组 AINP/AINM。 */
     uint8_t       id;            /* ID 寄存器值 (上电后读取)         */
     uint32_t      last_error;    /* 最近一次非零ERROR，重新初始化不覆盖历史故障证据。 */
     uint32_t      current_error; /* 最近一次ERROR读取值；每次初始化开始清零，与历史错误分开。 */
@@ -281,7 +286,7 @@ typedef struct {
     uint8_t       num_ch;        /* 实际使能的通道数 (init 写入)     */
     uint8_t       grounded_ainm; /* 0默认全诊断；1仅用于B1三路AIN1/3/5接AGND、增益1无缓冲。 */
     uint8_t       use_avdd_reference; /* 0内部2.5V，1使用AVDD并关闭内部基准；初始化前设置。 */
-    void        (*wait_ms)(uint32_t ms);  /* 延时回调, NULL=HAL_Delay 忙等 */
+    void (*wait_ms)(uint32_t ms);     /* 必填毫秒等待回调 */
 } ad7124_t;
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -298,7 +303,7 @@ typedef struct {
  */
 /**
  * @brief 发送64个高电平数据时钟，轮询POR结束后再等待4ms。
- * @param[in,out] d 含有效SPI send/transfer及CS端口；wait_ms可为NULL。
+ * @param[in,out] d 含有效SPI send/transfer、片选及毫秒等待回调。
  * @return IF_OK复位就绪；IF_TIMEOUT百次POR轮询耗尽；IF_ERR参数/读取错误，
  *         发送失败透传底层结果。
  * @note 先清空通道缓存并标记UNKNOWN；成功后的ADC_CTRL复位模式为CONT，
@@ -321,7 +326,7 @@ int  ad7124_read_id(ad7124_t *d);
  * @param[out] buf 非NULL、至少len字节；失败保持原值。
  * @param[in] len 读取字节数1..4，须匹配寄存器及DATA_STATUS配置。
  * @return IF_OK成功；IF_ERR参数或SPI访问失败。
- * @note 检查CS端口非NULL，不验证寄存器实际宽度；CS在传输失败后也释放。
+ * @note 检查片选和等待回调，不验证寄存器实际宽度；CS在传输失败后也释放。
  */
 int  ad7124_read_reg(ad7124_t *d, uint8_t reg, uint8_t *buf, uint8_t len);
 

@@ -9,6 +9,7 @@
 #include "main.h"
 #include "board_identity.h"
 #include "monitor_task.h"
+#include "monitor_diagnostics.h"
 #include "monitor_voltage_cal.h"
 #include "voltage_cal_gain.h"
 #include "uart_router.h"

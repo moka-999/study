@@ -1,5 +1,6 @@
 /* B1 三路 AD 分别以标称供电下的 PAC 稳态读数校准倍率；只修正测量值。 */
 #include "monitor_voltage_cal.h"
+#include "config_save.h"
 #include "board_adc_config.h"
 #include "board_storage_config.h"
 #include "flash_bsp.h"
@@ -231,9 +232,8 @@ void monitor_cal_apply_ad(monitor_snapshot_t *snapshot, uint32_t begin_ms, uint3
     taskEXIT_CRITICAL();
 }
 
-static void save_task(void *argument)
+static void save_calibration(void)
 {
-    (void)argument;
     taskENTER_CRITICAL();
     uint8_t valid = s_valid;
     uint16_t gains[MEMORY_MONITOR_RAIL_COUNT];
@@ -245,7 +245,6 @@ static void save_task(void *argument)
     s_storage = rc;
     s_write_state = rc == FLASH_STORE_OK ? WRITE_IDLE : WRITE_BACKOFF;
     taskEXIT_CRITICAL();
-    vTaskDelete(NULL);
 }
 
 void monitor_cal_storage_poll(monitor_snapshot_t *snapshot, uint32_t now_ms)
@@ -270,8 +269,8 @@ void monitor_cal_storage_poll(monitor_snapshot_t *snapshot, uint32_t now_ms)
         start = 1;
     }
     taskEXIT_CRITICAL();
-    /* W25 擦写在临时低优先级任务内进行。监测任务立即继续采集，最多一个写者。 */
-    if (start && xTaskCreate(save_task, "voltCal", 768U, NULL, tskIDLE_PRIORITY + 1U, NULL) != pdPASS) {
+    /* 启动 IP 与校准共用一个低优先级写者，采集任务不等待 Flash。 */
+    if (start && !config_save_submit(save_calibration)) {
         taskENTER_CRITICAL();
         s_write_state = WRITE_BACKOFF;
         s_storage = FLASH_STORE_ERR_IO;

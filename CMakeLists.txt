@@ -159,6 +159,7 @@ add_executable(b1
     HAL_Drv/ddr_voltage.c
     HAL_Drv/ddr_power.c
     HAL_Drv/pwr_ctrl.c
+    HAL_Drv/b1_monitor_config.c
     HAL_Drv/memory_monitor.c
     HAL_Drv/idd_stats.c
     HAL_Drv/uart_hw.c
@@ -173,12 +174,20 @@ add_executable(b1
     App/protocol/pc/pc_request_schema.c
     App/protocol/pc/pc_state_machine.c
     App/protocol/pc/pc_command_response.c
+    App/protocol/pc/pc_device_commands.c
+    App/protocol/pc/pc_session.c
+    App/protocol/pc/pc_power_reply.c
+    App/protocol/pc/pc_result_delivery.c
+    App/tasks/console/console_test_commands.c
     App/protocol/pc/pc_dispatch.c
     App/protocol/pc/pc_tester_info.c
     App/protocol/pc/pc_test_message.c
     App/protocol/pc/pc_shmoo.c
     App/protocol/pc/pc_site_control.c
     App/protocol/pc/pc_test_service.c
+    App/protocol/pc/pc_test_adapter.c
+    Core/Src/b1_power_board.c
+    Core/Src/b1_test_board.c
     App/protocol/pc/pc_power_service.c
     App/protocol/common/crc.c
     App/protocol/serial_net/serial_net.c
@@ -196,6 +205,8 @@ add_executable(b1
     App/tasks/rk/rk_idd.c
     App/tasks/rk/rk_link.c
     App/tasks/common/monitor_task.c
+    App/tasks/common/business_error.c
+    App/tasks/common/config_save.c
     App/tasks/common/monitor_voltage_cal.c
     App/tasks/common/task_watchdog.c
     App/protocol/b2/b2_protocol.c
@@ -312,3 +323,11 @@ target_include_directories(b1 PRIVATE "${CMAKE_BINARY_DIR}/ota-key"
 target_compile_definitions(b1 PRIVATE uECC_PLATFORM=uECC_arch_other uECC_WORD_SIZE=4
     uECC_SUPPORTS_secp160r1=0 uECC_SUPPORTS_secp192r1=0 uECC_SUPPORTS_secp224r1=0
     uECC_SUPPORTS_secp256k1=0 uECC_SUPPORT_COMPRESSED_POINT=0)
+
+# Keep warnings in application and board code actionable without changing vendor flags.
+get_target_property(b1_sources b1 SOURCES)
+foreach(source IN LISTS b1_sources)
+    if(source MATCHES "^(App|BSP|Core|HAL_Drv|LWIP)/.*\\.c$")
+        set_property(SOURCE "${source}" APPEND PROPERTY COMPILE_OPTIONS -Werror)
+    endif()
+endforeach()

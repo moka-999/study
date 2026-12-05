@@ -53,9 +53,9 @@
 #define TPS62868_FACTOR_2X0     20
 
 /* VOUT 寄存器倍率前的电压，从 0x00 到 0xff 共 256 档。 */
-#define TPS62868_BASE_MIN_MV    400U
-#define TPS62868_BASE_STEP_MV   5U
-#define TPS62868_BASE_MAX_MV    (TPS62868_BASE_MIN_MV + UINT8_MAX * TPS62868_BASE_STEP_MV)
+#define TPS62868_BASE_MIN_MV 400U
+#define TPS62868_BASE_STEP_MV 5U
+#define TPS62868_BASE_MAX_MV (TPS62868_BASE_MIN_MV + UINT8_MAX * TPS62868_BASE_STEP_MV)
 
 /* 纯计算。返回精确 VOUT 寄存器码 (0..255)，无法编码时返回 IF_ERR。 */
 int tps62868_voltage_code(uint8_t factor_x10, uint16_t mv);
