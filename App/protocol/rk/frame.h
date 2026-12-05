@@ -20,7 +20,7 @@
 #define TLV_TYPE_HEARTBEAT    0x0000U /* 仅接收兼容：空Value心跳；本端发送改为零TLV帧。 */
 #define TLV_TYPE_CMD          0x5000U /* 下行命令容器：起始2字节为小端CmdID。 */
 #define TLV_TYPE_RESULT_CMD   0x5001U /* 进度/结果所属算法或0x35查询回复编号：u16LE，2字节。 */
-#define TLV_TYPE_RESULT_ADDR  0x9001U /* 上行结果：u64LE、8字节；0表示该颗PASS，须整包核验1017。 */
+#define TLV_TYPE_RESULT_ADDR 0x9001U /* 上行结果：u64LE、8字节；失败地址含0均有效，颗粒结论须整包核验1017。 */
 #define TLV_TYPE_RESULT_DIE   0x3001U /* 明细颗粒编号：uint8、仅0/1，1字节；对应PC mirrorIndex。 */
 #define TLV_TYPE_RESULT_TIME  0x9002U /* 上行结果：小端uint64测试耗时，8字节，单位ms。 */
 #define TLV_TYPE_PROGRESS     0x3016U /* 与0x5001同帧：uint8进度0..100，1字节，不是完成标志。 */
@@ -129,7 +129,7 @@ int tlv_pack_cmd(uint16_t cmd, const uint8_t *data, uint16_t data_len,
                  uint64_t seq, uint8_t *out, uint16_t out_max);
 /* 仅准备IDD动作帧，不发送也不改变任务状态：cmd须为21..36，action须为0/1。
  * 5000仅含2字节小端编号；101A是独立TLV，不能塞入5000的可选参数区。
- * 成功返回27字节，非法参数/容量不足返回0且不写输出；当前编号发送路径不调用它。
+ * PARA 执行路径使用此编码；成功返回27字节，非法参数/容量不足返回0且不写输出。
  */
 int tlv_pack_idd_action(uint16_t cmd, uint8_t action, uint64_t seq,
                         uint8_t *out, uint16_t out_max);
@@ -161,10 +161,10 @@ int tlv_pack_heartbeat(uint64_t seq, uint8_t *out, uint16_t out_max);
  * 未知类型完整保留，交业务层决定是否忽略。输入与out不得重叠。
  */
 int tlv_unpack(const uint8_t *wire, uint16_t wire_len, tlv_frame_t *out);
-/* 单帧上行报告解码：进度由0x5001算法号与0x3016组成，不设置DETAILS有效位。
- * 最终详情须四项同帧各一次，可附带FAIL/进度；FAIL也可另帧，单独进度无效。
+/* 通用报告视图（兼容旧详情接口）：进度由0x5001算法号与0x3016组成，不设置DETAILS有效位。
+ * 此视图支持单颗四项详情、可选FAIL及进度字段；正式任务仅用它识别双字段进度。
  * 成功0；重复、缺算法号、残缺详情、宽度/取值错或混有下行命令返回-1并清空report。
- * 未知扩展和心跳不补齐结果；函数不做跨帧或Seq匹配，由RK任务汇总。
+ * 正式最终结果使用 rk_final_result_decode 在同一包内核验；事务层独立匹配 Seq。
  */
 int rk_report_decode(const tlv_frame_t *frame, rk_report_t *report);
 /* 解码一个完整最终包：5001+1017+9002，以及0/1/2组相邻9001+3001。

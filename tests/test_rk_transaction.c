@@ -1,5 +1,6 @@
 #include "support/qemu_assert.h"
 #include "../App/tasks/rk/rk_task.c"
+#include "../App/tasks/rk/rk_link.c"
 
 /* Drive one worker iteration at a time, using the real RK request and result codecs. */
 QueueHandle_t rkRequestQueue = (QueueHandle_t)1, rkResponseQueue = (QueueHandle_t)2;
@@ -7,6 +8,7 @@ static TickType_t now;
 static rk_request_t queued;
 static rk_response_t delivered[4];
 static unsigned event_count, wire_count;
+static const uint64_t first_tx = UINT64_MAX - 3U;
 static int queue_full;
 static tlv_frame_t last_frame;
 void vPortEnterCritical(void) {}
@@ -44,7 +46,7 @@ BaseType_t xQueueReceive(QueueHandle_t q, void *out, TickType_t wait)
 int uart_send(int id, uint8_t *wire, uint16_t length)
 {
     EXPECT(id == 0 && tlv_unpack(wire, length, &last_frame) >= 0);
-    EXPECT(last_frame.sequence == wire_count++);
+    EXPECT(last_frame.sequence == first_tx + wire_count++);
     return 0;
 }
 int rk_timing_manual_write_poll(void)
@@ -130,6 +132,9 @@ void trace_count(trace_group_t group, trace_direction_t direction)
 
 void test_main(void)
 {
+    /* Start near wrap so real transmissions exercise both sides of the reply window. */
+    s_next_sequence = first_tx;
+    EXPECT(rk_link_ready_begin(42) == 0);
     tlv_frame_t query = {.count = 1,
                          .payload_used = 2,
                          .units = {{TLV_TYPE_CMD, 0, 2}},
@@ -153,6 +158,7 @@ void test_main(void)
     EXPECT(wire_count == 3 && last_frame.payload[0] == request.command_id);
     uint64_t first_sequence = last_frame.sequence;
     ++request.cookie;
+    request.timeout_ms = 0; /* Keep the second command pending through the next periodic heartbeat. */
     EXPECT(!rk_link_request(&request));
     now += pdMS_TO_TICKS(21);
     queue_full = 1;
@@ -178,6 +184,25 @@ void test_main(void)
     rk_task_handoff_receive(&result); /* old result while the same algorithm runs for cookie 12 */
     process_request();
     EXPECT(event_count == 3 && wire_count == 4);
+    EXPECT(last_frame.sequence == UINT64_MAX);
+    now += pdMS_TO_TICKS(1000);
+    rk_task_handoff_heartbeat();
+    EXPECT(wire_count == 5 && last_frame.sequence == 0 && !last_frame.count);
+
+    /* Startup accepts a lagging echo inside the two transmitted heartbeats. */
+    tlv_frame_t heartbeat = {.sequence = first_tx};
+    rk_task_handoff_receive(&heartbeat);
+    heartbeat.sequence = 1;
+    rk_task_handoff_receive(&heartbeat);
+    EXPECT(rk_link_ready_poll(42) == 0);
+    heartbeat.sequence = UINT64_MAX;
+    rk_task_handoff_receive(&heartbeat);
+    EXPECT(rk_link_ready_poll(42) == 1);
+
+    result.sequence = 1;
+    rk_task_handoff_receive(&result);
+    process_request();
+    EXPECT(event_count == 3);
     result.sequence = last_frame.sequence;
     rk_task_handoff_receive(&result);
     process_request();

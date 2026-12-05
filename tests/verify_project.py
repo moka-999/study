@@ -422,8 +422,6 @@ def main() -> int:
     pc_dispatch = (ROOT / "App/protocol/pc/pc_dispatch.c").read_text(encoding="utf-8")
     device_commands = (ROOT / "App/protocol/pc/pc_device_commands.c").read_text(encoding="utf-8")
     pc_info = (ROOT / "App/protocol/pc/pc_tester_info.c").read_text(encoding="utf-8")
-    rk_frame = (ROOT / "App/protocol/rk/frame.c").read_text(encoding="utf-8")
-    rk_state = (ROOT / "App/protocol/rk/state_machine.c").read_text(encoding="utf-8")
     tcp_task = (ROOT / "App/tasks/pc/tcp_task.c").read_text(encoding="utf-8")
     rk_task = (ROOT / "App/tasks/rk/rk_task.c").read_text(encoding="utf-8")
     monitor_task = (ROOT / "App/tasks/common/monitor_task.c").read_text(encoding="utf-8")
@@ -476,12 +474,10 @@ def main() -> int:
             "UID_BASE" in boot_main and "pc_tester_info_load" in pc_dispatch and
             "firmware_version_current(" not in pc_dispatch,
             "Boot维护持久FRU，App只读；未焊W25首板显式使用常量")
-    require("return tlv_unpack(" in rk_state and
-            re.search(r"tlv_sm_get_frame\([^;]+\)\s*<\s*0", rk_task) and
-            "length < TLV_PAYLOAD_MIN" in rk_frame and
-            "frame->count >= TLV_MAX_PER_FRAME" in rk_frame and
-            "invalid_frame:" in rk_frame,
-            "RK必须传播解包错误并保留短帧/数量/整帧原子拒绝保护")
+    # The RK worker must handle decode failure. Fixed wire vectors, CRC checks
+    # and whole-frame rejection run against both receive APIs in the RK suite.
+    require(re.search(r"tlv_sm_get_frame\([^;]+\)\s*<\s*0", rk_task),
+            "RK任务必须在交付业务前处理解包失败")
     require(not (ROOT / "App/tasks/rk/hb_task.c").exists() and
             not (ROOT / "App/tasks/rk/hb_task.h").exists() and
             "StartHbTask" not in rtos_source + task_header and "hb_task.c" not in cmake,

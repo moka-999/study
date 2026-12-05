@@ -1,4 +1,4 @@
-#include "frame.h"
+#include "frame_internal.h"
 #include "crc.h"
 #include <string.h>
 
@@ -49,7 +49,6 @@ static const rk_tlv_rule_t s_tlv_rules[] = {
 static const rk_tlv_rule_t *find_tlv_rule(uint16_t type)
 {
     for (unsigned i = 0U; i < sizeof(s_tlv_rules) / sizeof(s_tlv_rules[0]); ++i) {
-        // 遍历表，查找匹配的Type
         if (s_tlv_rules[i].type == type) {
             return &s_tlv_rules[i];
         }
@@ -60,7 +59,6 @@ static const rk_tlv_rule_t *find_tlv_rule(uint16_t type)
 /* 已知类型查表检查宽度和标量范围；未知类型仍须通过边界及容量检查。 */
 static int value_valid(uint16_t type, const uint8_t *value, uint16_t length)
 {
-    //检查value是否合法
     if (length != 0U && value == NULL) return 0;
     const rk_tlv_rule_t *rule = find_tlv_rule(type);
     return rule == NULL ||
@@ -87,7 +85,6 @@ void frame_init(tlv_frame_t *frame)
     if (frame != NULL) memset(frame, 0, sizeof(*frame));
 }
 /* 返回线上TLV总长度，0是合法空心跳，-1才是非法帧；32位累加避免回绕。 */
-// 计算帧中所有TLV的总长度
 static int payload_length(const tlv_frame_t *frame)
 {
     if (frame == NULL || frame->count > TLV_MAX_PER_FRAME ||
@@ -104,86 +101,105 @@ static int payload_length(const tlv_frame_t *frame)
     }
     return (int)length;
 }
-//向frame中追加一个TLV单元
-int tlv_pack(tlv_frame_t *frame, uint16_t type, const uint8_t *value, uint16_t value_len)
+/* 调用方先验证当前帧、剩余容量和字段规则，再提交整个单元。 */
+static void append_unit(tlv_frame_t *frame, uint16_t type, const uint8_t *value, uint16_t size)
 {
-    if (frame == NULL || frame->count >= TLV_MAX_PER_FRAME ||
-        frame->payload_used > TLV_PAYLOAD_MAX ||
-        !value_valid(type, value, value_len)) return -1;
-    int used = payload_length(frame);
-    if (used < 0 ||
-        (uint32_t)used + 4U + value_len > TLV_PAYLOAD_MAX ||
-        value_len > TLV_PAYLOAD_MAX - frame->payload_used) return -1;
-    tlv_unit_t *unit = &frame->units[frame->count];
+    tlv_unit_t *unit = &frame->units[frame->count++];
     unit->type = type;
     unit->data_off = frame->payload_used;
-    unit->data_len = value_len;
-    if (value_len != 0U) memcpy(frame->payload + frame->payload_used, value, value_len);
-    frame->payload_used += value_len;
-    ++frame->count;
+    unit->data_len = size;
+    if (size) memcpy(frame->payload + frame->payload_used, value, size);
+    frame->payload_used += size;
+}
+
+int tlv_pack(tlv_frame_t *frame, uint16_t type, const uint8_t *value, uint16_t value_len)
+{
+    if (!frame || frame->count >= TLV_MAX_PER_FRAME || !value_valid(type, value, value_len)) return -1;
+    int used = payload_length(frame);
+    if (used < 0 || (uint32_t)used + 4U + value_len > TLV_PAYLOAD_MAX ||
+        value_len > TLV_PAYLOAD_MAX - frame->payload_used)
+        return -1;
+    append_unit(frame, type, value, value_len);
     return 0;
 }
-// 将TLV组装为完整帧，包含头、长度、CRC和尾
+
+static void write_le16(uint8_t *out, uint16_t value)
+{
+    out[0] = (uint8_t)value;
+    out[1] = (uint8_t)(value >> 8);
+}
+
+static void write_unit_header(uint8_t *out, uint16_t type, uint16_t size)
+{
+    write_be16(out, type);
+    write_be16(out + 2, size);
+}
+
+/* TLV 已就位。各发送入口共用同一帧头、序号及两段 CRC 的覆盖范围。 */
+static int finish_frame(uint8_t *out, uint16_t length, uint64_t seq)
+{
+    out[0] = TLV_SYNC_HEADER;
+    write_be16(out + 1, length);
+    write_le16(out + 3, crc16_modbus(out, 3U));
+    for (unsigned i = 0; i < RK_WIRE_SEQ_SIZE; ++i) out[RK_WIRE_HEADER_SIZE + i] = (uint8_t)(seq >> (56U - 8U * i));
+    write_le16(out + TLV_PAYLOAD_OFFSET + length, crc16_modbus(out + RK_WIRE_HEADER_SIZE, RK_WIRE_SEQ_SIZE + length));
+    out[TLV_FRAME_MIN + length - 1U] = TLV_SYNC_FOOTER;
+    return TLV_FRAME_MIN + length;
+}
+
 int tlv_pack_frame(const tlv_frame_t *in, uint64_t seq, uint8_t *out, uint16_t out_max)
 {
     int length = payload_length(in);
-    if (out == NULL || length < 0 || out_max < (unsigned)length + 16U) return 0;
-
-    out[0] = TLV_SYNC_HEADER;
-
-    write_be16(out + 1, length);
-    uint16_t crc = crc16_modbus(out, 3U);
-    out[3] = (uint8_t)crc;
-    out[4] = (uint8_t)(crc >> 8);
-
-    for (uint8_t i = 0U; i < 8U; ++i) out[5U + i] = (uint8_t)(seq >> (56U - 8U * i));
-    uint16_t pos = 13U;
-
-    for (uint8_t i = 0U; i < in->count; ++i) {
+    if (!out || length < 0 || out_max < TLV_FRAME_MIN + (unsigned)length) return 0;
+    uint8_t *next = out + TLV_PAYLOAD_OFFSET;
+    for (uint8_t i = 0; i < in->count; ++i) {
         const tlv_unit_t *unit = &in->units[i];
-        write_be16(out + pos, unit->type);
-        write_be16(out + pos + 2U, unit->data_len);
-        if (unit->data_len != 0U) memcpy(out + pos + 4U, tlv_unit_get_data(in, unit), unit->data_len);
-        pos += 4U + unit->data_len;
+        write_unit_header(next, unit->type, unit->data_len);
+        if (unit->data_len) memcpy(next + 4, tlv_unit_get_data(in, unit), unit->data_len);
+        next += 4U + unit->data_len;
     }
-
-    crc = crc16_modbus(out + 5, length + 8U);
-    out[pos++] = (uint8_t)crc;
-    out[pos++] = (uint8_t)(crc >> 8);
-
-    out[pos++] = TLV_SYNC_FOOTER;
-    return pos;
+    return finish_frame(out, (uint16_t)length, seq);
 }
-// 组装算法命令帧的便捷封装；只组帧，不发送串口数据。
+
+static void write_command(uint8_t *out, uint16_t type, uint16_t cmd, uint16_t extra_size)
+{
+    write_unit_header(out, type, 2U + extra_size);
+    write_le16(out + 4, cmd);
+}
+
 int tlv_pack_cmd(uint16_t cmd, const uint8_t *data, uint16_t data_len,
                  uint64_t seq, uint8_t *out, uint16_t out_max)
 {
-    if (out == NULL || data_len > TLV_CMD_DATA_MAX || out_max < TLV_CMD_FRAME_SIZE + data_len ||
-        (data_len != 0U && data == NULL)) return 0;
-    tlv_frame_t frame;
-    frame_init(&frame);
-    frame.count = 1U;
-    frame.payload_used = data_len + 2U;
-    frame.units[0].type = TLV_TYPE_CMD;
-    frame.units[0].data_len = data_len + 2U;
-    frame.payload[0] = (uint8_t)cmd;
-    frame.payload[1] = (uint8_t)(cmd >> 8);
-    if (data_len != 0U) memcpy(frame.payload + 2, data, data_len);
-    return tlv_pack_frame(&frame, seq, out, out_max);
+    if (!out || data_len > TLV_CMD_DATA_MAX || out_max < TLV_CMD_FRAME_SIZE + data_len || (data_len && !data)) return 0;
+    uint8_t *payload = out + TLV_PAYLOAD_OFFSET;
+    /* 先移动参数，允许调用方用同一缓冲保存参数和最终报文。 */
+    if (data_len) memmove(payload + 6, data, data_len);
+    write_command(payload, TLV_TYPE_CMD, cmd, data_len);
+    return finish_frame(out, 6U + data_len, seq);
 }
 
-/* 进入/退出各是一条独立请求；本函数只编码已确认的字段，不推断RK的阶段应答。 */
+/* IDD 和设置/查询使用两个相邻 TLV：命令号与独立的小端标量。 */
+static int pack_command_scalar(uint16_t command_type, uint16_t cmd, uint16_t scalar_type, uint64_t value, uint8_t width,
+                               uint64_t seq, uint8_t *out, uint16_t out_max)
+{
+    uint16_t length = 6U + 4U + width;
+    if (!out || out_max < TLV_FRAME_MIN + length) return 0;
+    uint8_t *command = out + TLV_PAYLOAD_OFFSET;
+    write_command(command, command_type, cmd, 0U);
+    uint8_t *scalar = command + 6;
+    write_unit_header(scalar, scalar_type, width);
+    for (unsigned i = 0; i < width; ++i) {
+        scalar[4U + i] = (uint8_t)value;
+        value >>= 8;
+    }
+    return finish_frame(out, length, seq);
+}
+
 int tlv_pack_idd_action(uint16_t cmd, uint8_t action, uint64_t seq,
                         uint8_t *out, uint16_t out_max)
 {
-    if (cmd < 21U || cmd > 36U || action > 1U ||
-        out == NULL || out_max < TLV_IDD_ACTION_FRAME_SIZE) return 0;
-    tlv_frame_t frame;
-    frame_init(&frame);
-    uint8_t command[2] = {(uint8_t)cmd, (uint8_t)(cmd >> 8)};
-    if (tlv_pack(&frame, TLV_TYPE_CMD, command, sizeof(command)) != 0 ||
-        tlv_pack(&frame, TLV_TYPE_PARAM_ACTION, &action, sizeof(action)) != 0) return 0;
-    return tlv_pack_frame(&frame, seq, out, out_max);
+    if (cmd < 21U || cmd > 36U || action > 1U) return 0;
+    return pack_command_scalar(TLV_TYPE_CMD, cmd, TLV_TYPE_PARAM_ACTION, action, 1U, seq, out, out_max);
 }
 
 int rk_is_timing_command(uint16_t cmd)
@@ -193,15 +209,8 @@ int rk_is_timing_command(uint16_t cmd)
 
 int tlv_pack_timing(uint16_t cmd, uint32_t value, uint64_t seq, uint8_t *out, uint16_t out_max)
 {
-    if (!rk_is_timing_command(cmd) || !out || out_max < TLV_TIMING_FRAME_SIZE) return 0;
-    tlv_frame_t frame;
-    frame_init(&frame);
-    uint8_t command[2] = {(uint8_t)cmd, (uint8_t)(cmd >> 8)};
-    uint8_t bytes[4];
-    for (unsigned i = 0U; i < sizeof(bytes); ++i) bytes[i] = (uint8_t)(value >> (8U * i));
-    if (tlv_pack(&frame, TLV_TYPE_CMD, command, sizeof(command)) != 0 ||
-        tlv_pack(&frame, TLV_TYPE_TIMING_VALUE, bytes, sizeof(bytes)) != 0) return 0;
-    return tlv_pack_frame(&frame, seq, out, out_max);
+    if (!rk_is_timing_command(cmd)) return 0;
+    return pack_command_scalar(TLV_TYPE_CMD, cmd, TLV_TYPE_TIMING_VALUE, value, 4U, seq, out, out_max);
 }
 
 const char *rk_timing_index_name(uint8_t index)
@@ -216,13 +225,8 @@ const char *rk_timing_index_name(uint8_t index)
 
 int tlv_pack_timing_query(uint8_t index, uint64_t seq, uint8_t *out, uint16_t out_max)
 {
-    if (!rk_timing_index_name(index) || !out || out_max < TLV_TIMING_QUERY_FRAME_SIZE) return 0;
-    tlv_frame_t frame;
-    frame_init(&frame);
-    const uint8_t command[] = {RK_CMD_QUERY_TIMING, 0U};
-    if (tlv_pack(&frame, TLV_TYPE_CMD, command, sizeof(command)) != 0 ||
-        tlv_pack(&frame, TLV_TYPE_TIMING_INDEX, &index, sizeof(index)) != 0) return 0;
-    return tlv_pack_frame(&frame, seq, out, out_max);
+    if (!rk_timing_index_name(index)) return 0;
+    return pack_command_scalar(TLV_TYPE_CMD, RK_CMD_QUERY_TIMING, TLV_TYPE_TIMING_INDEX, index, 1U, seq, out, out_max);
 }
 
 int rk_timing_readback_decode(const tlv_frame_t *frame, uint8_t expected_index,
@@ -258,15 +262,8 @@ int rk_timing_readback_decode(const tlv_frame_t *frame, uint8_t expected_index,
 
 int tlv_pack_frequency(int64_t value, uint64_t seq, uint8_t *out, uint16_t out_max)
 {
-    if (!out || out_max < TLV_FREQUENCY_FRAME_SIZE) return 0;
-    tlv_frame_t frame;
-    frame_init(&frame);
-    uint8_t command[2] = {RK_CMD_QUERY_FREQUENCY, 0U};
-    uint8_t bytes[8];
-    for (unsigned i = 0U; i < sizeof(bytes); ++i) bytes[i] = (uint8_t)((uint64_t)value >> (8U * i));
-    if (tlv_pack(&frame, TLV_TYPE_RESULT_CMD, command, sizeof(command)) != 0 ||
-        tlv_pack(&frame, TLV_TYPE_FREQUENCY_VALUE, bytes, sizeof(bytes)) != 0) return 0;
-    return tlv_pack_frame(&frame, seq, out, out_max);
+    return pack_command_scalar(TLV_TYPE_RESULT_CMD, RK_CMD_QUERY_FREQUENCY, TLV_TYPE_FREQUENCY_VALUE, (uint64_t)value,
+                               8U, seq, out, out_max);
 }
 
 int rk_is_frequency_query(const tlv_frame_t *frame)
@@ -279,36 +276,43 @@ int rk_is_frequency_query(const tlv_frame_t *frame)
 
 int tlv_pack_heartbeat(uint64_t seq, uint8_t *out, uint16_t out_max)
 {
-    tlv_frame_t frame;
-    frame_init(&frame);
-    return tlv_pack_frame(&frame, seq, out, out_max);
+    if (!out || out_max < TLV_FRAME_MIN) return 0;
+    return finish_frame(out, 0U, seq);
 }
 
-int tlv_unpack(const uint8_t *wire, uint16_t wire_len, tlv_frame_t *out)
+int rk_frame_decode_body(const uint8_t *body, uint16_t body_len, tlv_frame_t *out)
 {
-    // 检查输入参数和帧头尾、长度、CRC
-    if (out == NULL) return -1;
+    if (!out) return -1;
     frame_init(out);
-    if (wire == NULL || wire_len < TLV_FRAME_MIN || wire_len > TLV_FRAME_MAX) return -1;
-    uint16_t length = tlv_get_length(wire + 1);
-    if ((length != 0U && length < TLV_PAYLOAD_MIN) || length > TLV_PAYLOAD_MAX || wire_len != length + 16U ||
-        wire[0] != TLV_SYNC_HEADER || wire[wire_len - 1U] != TLV_SYNC_FOOTER ||
-        crc16_modbus(wire, 5U) != 0U || crc16_modbus(wire + 5, length + 10U) != 0U) return -1;
-    // 解析seq
-    for (uint8_t i = 0U; i < 8U; ++i) out->sequence = (out->sequence << 8) | wire[5U + i];
-    uint16_t offset = 13U, end = 13U + length;
-    // 遍历解析TLV单元
-    while (offset < end) {
-        if ((uint16_t)(end - offset) < 4U) goto invalid_frame;
-        uint16_t type = tlv_get_length(wire + offset);
-        uint16_t size = tlv_get_length(wire + offset + 2U);
+    if (!body || body_len < RK_WIRE_SEQ_SIZE || body_len > RK_WIRE_SEQ_SIZE + TLV_PAYLOAD_MAX) return -1;
+    for (unsigned i = 0; i < RK_WIRE_SEQ_SIZE; ++i) out->sequence = (out->sequence << 8) | body[i];
+    uint16_t offset = RK_WIRE_SEQ_SIZE;
+    while (offset < body_len) {
+        if (body_len - offset < 4 || out->count >= TLV_MAX_PER_FRAME) goto invalid_frame;
+        uint16_t type = tlv_get_length(body + offset);
+        uint16_t size = tlv_get_length(body + offset + 2U);
         offset += 4U;
-        //把解析出来的TLV单元追加到frameout中，如果失败则返回-1
-        if (size > end - offset || tlv_pack(out, type, wire + offset, size) != 0) goto invalid_frame;
+        if (size > body_len - offset || !value_valid(type, body + offset, size)) goto invalid_frame;
+        /* 从空帧顺序解码，累计 Value 字节数受已验证的线上 TLV 区总长限制。 */
+        append_unit(out, type, body + offset, size);
         offset += size;
     }
     return out->count;
 invalid_frame:
+    frame_init(out);
+    return -1;
+}
+
+int tlv_unpack(const uint8_t *wire, uint16_t wire_len, tlv_frame_t *out)
+{
+    if (!out) return -1;
+    if (wire && wire_len >= TLV_FRAME_MIN && wire_len <= TLV_FRAME_MAX) {
+        uint16_t length = tlv_get_length(wire + 1);
+        if (wire_len == TLV_FRAME_MIN + length && wire[0] == TLV_SYNC_HEADER &&
+            wire[wire_len - 1U] == TLV_SYNC_FOOTER && crc16_modbus(wire, RK_WIRE_HEADER_SIZE) == 0U &&
+            crc16_modbus(wire + RK_WIRE_HEADER_SIZE, RK_WIRE_SEQ_SIZE + length + 2U) == 0U)
+            return rk_frame_decode_body(wire + RK_WIRE_HEADER_SIZE, RK_WIRE_SEQ_SIZE + length, out);
+    }
     frame_init(out);
     return -1;
 }

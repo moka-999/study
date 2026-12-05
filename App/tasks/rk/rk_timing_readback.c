@@ -248,16 +248,11 @@ void rk_timing_readback_note_queued(uint64_t seq)
     taskEXIT_CRITICAL();
 }
 
-static bool in_window(uint64_t seq, uint64_t first, uint64_t last)
-{
-    return seq - first <= last - first;
-}
-
 void rk_timing_readback_heartbeat_rx(uint64_t seq)
 {
     taskENTER_CRITICAL();
     if (s_startup.phase == READ_WAIT_HEARTBEAT && s_startup.heartbeat_sent &&
-        in_window(seq, s_startup.first_heartbeat, s_startup.last_heartbeat)) {
+        rk_sequence_in_window(seq, s_startup.first_heartbeat, s_startup.last_heartbeat)) {
         s_startup.ready = true;
         s_startup.phase = READ_NEXT;
     }
@@ -302,8 +297,8 @@ int rk_timing_readback_receive(const tlv_frame_t *frame)
         check_summary_t summary = {0};
         taskENTER_CRITICAL();
         bool matched = (s_waiting & index_bit(index)) &&
-            in_window(frame->sequence, s_query[index].first_seq, s_last_queued_seq) &&
-            !expired(index, xTaskGetTickCount());
+                       rk_sequence_in_window(frame->sequence, s_query[index].first_seq, s_last_queued_seq) &&
+                       !expired(index, xTaskGetTickCount());
         if (matched) {
             finish_index(index);
             summary = finish_all_items(index_bit(index), true);

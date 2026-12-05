@@ -146,8 +146,7 @@ void rk_link_ready_note_rx(const tlv_frame_t *frame)
          frame->units[0].data_len == 0U))) return;
     taskENTER_CRITICAL();
     int first = !s_ready.ready && s_ready.token != 0U && s_ready.tx_seen &&
-        (uint64_t)(frame->sequence - s_ready.first_tx) <=
-        (uint64_t)(s_ready.last_tx - s_ready.first_tx);
+                rk_sequence_in_window(frame->sequence, s_ready.first_tx, s_ready.last_tx);
     int queried = s_frequency.token ? s_frequency.status != 0 : -1;
     s_manual_frequency = -1; /* SPL 已进入运行阶段，本次手动启动的频率到此为止。 */
     if (first) s_ready.ready = 1U;

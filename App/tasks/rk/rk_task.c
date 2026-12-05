@@ -230,8 +230,7 @@ static void accept_frame(const tlv_frame_t *frame)
     /* IDD不等待RK回应；对方的进度/未知算法FAIL不能代替5s采集与退出。 */
     if (s_pending.idd) return;
     //seq是否合规
-    if ((uint64_t)(frame->sequence - s_pending.sequence) >
-        (uint64_t)(s_pending.last_tx_sequence - s_pending.sequence)) {
+    if (!rk_sequence_in_window(frame->sequence, s_pending.sequence, s_pending.last_tx_sequence)) {
         note_rx_reject(RK_RX_REJECT_SEQUENCE, frame, 0U);
         return;
     }

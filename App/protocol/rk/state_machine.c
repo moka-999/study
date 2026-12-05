@@ -1,4 +1,5 @@
 #include "state_machine.h"
+#include "frame_internal.h"
 #include "crc.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -16,15 +17,19 @@ void tlv_sm_reset(tlv_sm_t *sm)
     sm->expect = 0U;
     sm->ready_len = 0U;
 }
+static int expire_frame(tlv_sm_t *sm, uint32_t now, uint32_t timeout_ms)
+{
+    if (sm->state == TLV_SM_IDLE || (uint32_t)(now - sm->last_tick) < pdMS_TO_TICKS(timeout_ms)) return 0;
+    tlv_sm_reset(sm);
+    return 1;
+}
+
 int tlv_sm_check_timeout(tlv_sm_t *sm, uint32_t timeout_ms)
 {
-    if (sm == NULL || sm->state == TLV_SM_IDLE) return 0;
-    if ((uint32_t)(xTaskGetTickCount() - sm->last_tick) >= pdMS_TO_TICKS(timeout_ms)) {
-        tlv_sm_reset(sm);
-        return 1;
-    }
-    return 0;
+    if (!sm || sm->state == TLV_SM_IDLE) return 0;
+    return expire_frame(sm, xTaskGetTickCount(), timeout_ms);
 }
+
 /* 头校验失败时保留后续可能的5A前缀；头完整长度始终是5，不是剩余4字节。 */
 static void resync_header(tlv_sm_t *sm)
 {
@@ -34,7 +39,7 @@ static void resync_header(tlv_sm_t *sm)
             sm->pos -= i;
             memmove(sm->buf, sm->buf + i, sm->pos);
             sm->state = TLV_SM_HEADER;
-            sm->expect = 5U;
+            sm->expect = RK_WIRE_HEADER_SIZE;
             return;
         }
     }
@@ -51,7 +56,7 @@ static int handle_idle(tlv_sm_t *sm, uint8_t byte)
 {
     if (byte == TLV_SYNC_HEADER) {
         sm->state = TLV_SM_HEADER;
-        sm->expect = 5U; /* 帧头1 + Length2 + HCRC2。 */
+        sm->expect = RK_WIRE_HEADER_SIZE; /* 帧头1 + Length2 + HCRC2。 */
     } else {
         sm->pos = 0U;
     }
@@ -66,14 +71,14 @@ static int handle_header(tlv_sm_t *sm, uint8_t byte)
     //读取length字段
     uint16_t length = tlv_get_length(sm->buf + 1);
     //检查hcrc字段
-    if (crc16_modbus(sm->buf, 5U) != 0U ||
-        (length != 0U && length < TLV_PAYLOAD_MIN) || length > TLV_PAYLOAD_MAX) {
+    if (crc16_modbus(sm->buf, RK_WIRE_HEADER_SIZE) != 0U || (length != 0U && length < TLV_PAYLOAD_MIN) ||
+        length > TLV_PAYLOAD_MAX) {
         resync_header(sm);
         return 0;
     }
     //头部校验通过，切换到下个状态和接收期望
     sm->state = TLV_SM_DATA;
-    sm->expect = 13U + length; /* 头5 + Seq8 + TLV区Length。 */
+    sm->expect = TLV_PAYLOAD_OFFSET + length;
     return 0;
 }
 
@@ -95,7 +100,7 @@ static int handle_crc(tlv_sm_t *sm, uint8_t byte)
     //尾部crc校验
     (void)byte;
     if (sm->pos < sm->expect) return 0;
-    if (crc16_modbus(sm->buf + 5, sm->pos - 5U) != 0U) {
+    if (crc16_modbus(sm->buf + RK_WIRE_HEADER_SIZE, sm->pos - RK_WIRE_HEADER_SIZE) != 0U) {
         tlv_sm_reset(sm);
         return -1;
     }
@@ -121,7 +126,7 @@ static int handle_footer(tlv_sm_t *sm, uint8_t byte)
         sm->buf[0] = byte;
         sm->pos = 1U;
         sm->state = TLV_SM_HEADER;
-        sm->expect = 5U;
+        sm->expect = RK_WIRE_HEADER_SIZE;
     }
     return -1;
 }
@@ -149,11 +154,10 @@ int tlv_sm_feed(tlv_sm_t *sm, uint8_t byte)
         tlv_sm_reset(sm);
         return -1;
     }
-    //检查半帧是否超过100ms未收到新字节，如果超过则重置状态机
-    (void)tlv_sm_check_timeout(sm, RK_BYTE_TIMEOUT_MS);
-    // 将当前字节写入缓冲区，并更新位置和时间戳
+    uint32_t now = xTaskGetTickCount();
+    (void)expire_frame(sm, now, RK_BYTE_TIMEOUT_MS);
     sm->ready_len = 0U;
-    sm->last_tick = xTaskGetTickCount();
+    sm->last_tick = now;
     if (sm->pos >= TLV_FRAME_MAX) tlv_sm_reset(sm);
     sm->buf[sm->pos++] = byte;
     // 调用当前状态对应的处理函数，传入状态机和当前字节，返回处理结果
@@ -161,10 +165,11 @@ int tlv_sm_feed(tlv_sm_t *sm, uint8_t byte)
 }
 int tlv_sm_get_frame(tlv_sm_t *sm, tlv_frame_t *frame)
 {
-    if (sm == NULL || sm->ready_len == 0U) {
+    if (!sm || sm->ready_len < TLV_FRAME_MIN || sm->ready_len > TLV_FRAME_MAX) {
         frame_init(frame);
         return -1;
     }
-    //将完整的缓冲帧交给tlv_unpack函数进行解析，并将结果存储在frame中，返回解析结果
-    return tlv_unpack(sm->buf, sm->ready_len, frame);
+    /* feed 已按收包次序验证两段 CRC、尾字节和整帧长度。 */
+    return rk_frame_decode_body(sm->buf + RK_WIRE_HEADER_SIZE,
+                                sm->ready_len - RK_WIRE_HEADER_SIZE - RK_WIRE_TRAILER_SIZE, frame);
 }
