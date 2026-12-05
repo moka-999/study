@@ -47,6 +47,7 @@ def source_sha256(path: Path) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-dir", type=Path, default=ROOT / "build/standalone/Debug")
+    parser.add_argument("--require-images", action="store_true", help="fail if build outputs are missing")
     args = parser.parse_args()
     # Ctrl+Shift+B用于只取ELF/BIN；显式烧录任务必须由用户另外选择。
     tasks = json.loads((ROOT / ".vscode/tasks.json").read_text(encoding="utf-8-sig"))["tasks"]
@@ -283,7 +284,6 @@ def main() -> int:
     # TPS/PAC/DDR电源基线只绑定B1实际总线；当前BRD由PC6统一控制4V和TPS。
     tps_header = (ROOT / "BSP/TPS62868/tps62868.h").read_text(encoding="utf-8")
     pac_header = (ROOT / "BSP/PAC1934/pac1934.h").read_text(encoding="utf-8")
-    ddr_header = (ROOT / "HAL_Drv/ddr_power.h").read_text(encoding="utf-8")
     ddr_source = (ROOT / "HAL_Drv/ddr_power.c").read_text(encoding="utf-8")
     power_header = (ROOT / "HAL_Drv/pwr_ctrl.h").read_text(encoding="utf-8")
     power_source = (ROOT / "HAL_Drv/pwr_ctrl.c").read_text(encoding="utf-8")
@@ -302,14 +302,6 @@ def main() -> int:
     require("&i2c1_if" in ddr_source and "&i2c2_if" in ddr_source and
             "&i2c4_if" in ddr_source,
             "VDD1/VDD2/VDDQ未分别绑定I2C1/I2C2/逻辑I2C4")
-    require("DDR_VDD1_STEP_MV         10" in ddr_header and
-            "DDR_VDDX_STEP_MV         5" in ddr_header and
-            "DDR_VDD1_WRITABLE_MIN_MV 800" in ddr_header and
-            "DDR_VDD1_WRITABLE_MAX_MV 3350" in ddr_header and
-            "DDR_VDDX_WRITABLE_MIN_MV 400" in ddr_header and
-            "DDR_VDDX_WRITABLE_MAX_MV 1675" in ddr_header and
-            "steps[rail] * _step_mv[rail]" in ddr_source,
-            "DDR三路原生步进全可写范围接口缺失")
     require("B1_PWR_4V0_EN_PORT" in power_source and
             "B1_PWR_3V3_EN_PORT" in power_source and
             "B1_PWR_DDR_EN_PORT" in power_source and
@@ -643,6 +635,9 @@ def main() -> int:
     manifest_path = args.build_dir / "b1.manifest.json"
     image_path = args.build_dir / "b1.bin"
     payload_path = args.build_dir / "b1.version.bin"
+    if args.require_images:
+        for artifact in (manifest_path, image_path, payload_path):
+            require(artifact.is_file(), f"Missing required build artifact: {artifact}")
     if manifest_path.exists() and image_path.exists() and payload_path.exists():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         image = image_path.read_bytes()

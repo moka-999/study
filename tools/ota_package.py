@@ -77,6 +77,33 @@ def make_header(key, app, version):
     return manifest + r.to_bytes(32, "big") + s.to_bytes(32, "big")
 
 
+def signed_elf(path: Path, header: bytes) -> bytearray:
+    """只替换链接器保留的 .ota_factory 内容，保持所有装载段及其 LMA 不变。"""
+    elf = bytearray(path.read_bytes())
+    if len(elf) < 52 or elf[:7] != b"\x7fELF\x01\x01\x01" or struct.unpack_from("<HH", elf, 16) != (2, 40):
+        raise ValueError("需要 32 位小端 ARM 可执行 ELF")
+    table = struct.unpack_from("<I", elf, 32)[0]
+    entry_size, count, names_index = struct.unpack_from("<HHH", elf, 46)
+    section = struct.Struct("<10I")
+    if entry_size != section.size or names_index >= count or table + count * entry_size > len(elf):
+        raise ValueError("ELF 节表无效")
+
+    sections = list(section.iter_unpack(memoryview(elf)[table:table + count * entry_size]))
+    names = sections[names_index]
+    if names[1] != 3 or names[4] + names[5] > len(elf):
+        raise ValueError("ELF 节名表无效")
+    strings = elf[names[4]:names[4] + names[5]]
+    matches = [sh for sh in sections if strings.startswith(b".ota_factory\x00", sh[0])]
+    if len(matches) != 1:
+        raise ValueError("需要唯一的 .ota_factory 出厂清单节")
+    _, kind, flags, address, offset, size, *_ = matches[0]
+    if (kind != 1 or not flags & 2 or address != BASE - HEADER_SIZE or
+            size != HEADER_SIZE or len(header) != size or offset + size > len(elf)):
+        raise ValueError("出厂清单节的类型、地址、长度或文件范围无效")
+    elf[offset:offset + size] = header
+    return elf
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("public", "pack"))
@@ -102,15 +129,15 @@ def main():
         work = Path(work)
         image = work / "merged.bin"
         subprocess.run([args.objcopy, "-O", "binary", args.elf, image], check=True)
-        app = image.read_bytes()[APP_OFFSET:]
+        unsigned = image.read_bytes()
+        app = unsigned[APP_OFFSET:]
         header = make_header(key, app, args.version)
-        record = work / "factory.bin"
-        record.write_bytes(header)
         patched = work / "signed.elf"
-        subprocess.run([args.objcopy, "--update-section", f".ota_factory={record}", args.elf, patched], check=True)
+        patched.write_bytes(signed_elf(args.elf, header))
+        patched.chmod(args.elf.stat().st_mode)
         subprocess.run([args.objcopy, "-O", "binary", patched, image], check=True)
         merged = image.read_bytes()
-        if merged[APP_OFFSET-HEADER_SIZE:APP_OFFSET] != header or merged[APP_OFFSET:] != app:
+        if merged != unsigned[:APP_OFFSET - HEADER_SIZE] + header + app:
             raise ValueError("工厂清单或签名后的 App 回读不一致")
         package = work / "app.ota"
         package.write_bytes(header + app)

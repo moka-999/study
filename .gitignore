@@ -4,3 +4,4 @@
 *.su
 *.o
 *.elf
+__pycache__/

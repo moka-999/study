@@ -31,18 +31,6 @@ static void remember_target(void)
     s_ready_valid = 1U;
 }
 
-static int valid_mv(ddr_memory_type_t type, const uint16_t mv[DDR_RAIL_COUNT])
-{
-    if ((unsigned)type > DDR_MEMORY_LPDDR4X) return 0;
-    for (unsigned i = 0; i < DDR_RAIL_COUNT; ++i) {
-        uint16_t min = i == DDR_RAIL_VDD1 ? DDR_VDD1_WRITABLE_MIN_MV : DDR_VDDX_WRITABLE_MIN_MV;
-        uint16_t max = i == DDR_RAIL_VDD1 ? DDR_VDD1_WRITABLE_MAX_MV : DDR_VDDX_WRITABLE_MAX_MV;
-        uint16_t step = i == DDR_RAIL_VDD1 ? DDR_VDD1_STEP_MV : DDR_VDDX_STEP_MV;
-        if (mv[i] < min || mv[i] > max || (mv[i] - min) % step != 0U) return 0;
-    }
-    return 1;
-}
-
 int pc_power_service_configure(const pc_power_config_t *config,
                                const pc_power_rk_adapter_t *adapter)
 {
@@ -131,7 +119,7 @@ const char *pc_power_service_start(pc_power_action_t action,
             next.mv[i] = ddr_power_get_training_mv(i);
     }
     if (action != PC_POWER_OFF) {
-        if (!valid_mv(next.memory_type, next.mv) ||
+        if ((unsigned)next.memory_type > DDR_MEMORY_LPDDR4X || !ddr_voltage_targets_valid(next.mv) ||
             (target && (unsigned)target->boot_mode >= BOOT_MODE_COUNT)) return "invalidArgument";
         if (!pwr_ctrl_is_configured()) return "notConfigured";
     }

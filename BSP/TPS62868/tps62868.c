@@ -40,25 +40,21 @@ int tps62868_scan(i2c_if_t *bus, uint8_t *addrs, uint8_t max)
                         TPS62868_CTL_RAMP_SPEED(TPS62868_RAMP_1MV_US))
 
 /* ── VOUT 设置: 按因子换算并写寄存器 ── */
+int tps62868_voltage_code(uint8_t factor_x10, uint16_t mv)
+{
+    if (!factor_x10) return IF_ERR;
+    const int32_t offset = (int32_t)mv * 10 - (int32_t)TPS62868_BASE_MIN_MV * factor_x10;
+    const int32_t step = (int32_t)TPS62868_BASE_STEP_MV * factor_x10;
+    if (offset < 0 || offset % step != 0) return IF_ERR;
+    const int32_t code = offset / step;
+    return code <= UINT8_MAX ? code : IF_ERR;
+}
+
 static int _set_vout(tps62868_t *d, uint8_t reg, uint16_t mv)
 {
-    int32_t base_mv;
-    int32_t code;
-
-    if (!d || d->factor_x10 == 0U) return IF_ERR;
-
-    /*
-     * 先还原为器件寄存器所表示的“因子前电压”。若目标电压不能被
-     * 当前器件因子和5mV步进精确表示，直接拒绝，避免1805mV在x2
-     * 器件上被悄悄截断成1800mV。
-     */
-    if (((int32_t)mv * 10) % d->factor_x10 != 0) return IF_ERR;
-    base_mv = (int32_t)mv * 10 / d->factor_x10;
-    if (base_mv < 400 || ((base_mv - 400) % 5) != 0) return IF_ERR;
-
-    code = (base_mv - 400) / 5;
-    if (code < 0 || code > 0xFF) return IF_ERR;       /* 超出可设范围 */
-    return tps62868_write_reg(d, reg, (uint8_t)code);
+    if (!d) return IF_ERR;
+    int code = tps62868_voltage_code(d->factor_x10, mv);
+    return code < 0 ? IF_ERR : tps62868_write_reg(d, reg, (uint8_t)code);
 }
 
 int tps62868_set_vout1(tps62868_t *d, uint16_t mv)

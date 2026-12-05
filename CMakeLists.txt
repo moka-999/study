@@ -156,6 +156,7 @@ add_executable(b1
     HAL_Drv/qspi_hw.c
     HAL_Drv/i2c_hw.c
     HAL_Drv/spi_hw.c
+    HAL_Drv/ddr_voltage.c
     HAL_Drv/ddr_power.c
     HAL_Drv/pwr_ctrl.c
     HAL_Drv/memory_monitor.c
@@ -171,6 +172,7 @@ add_executable(b1
     App/protocol/pc/pc_request_fields.c
     App/protocol/pc/pc_request_schema.c
     App/protocol/pc/pc_state_machine.c
+    App/protocol/pc/pc_command_response.c
     App/protocol/pc/pc_dispatch.c
     App/protocol/pc/pc_tester_info.c
     App/protocol/pc/pc_test_message.c

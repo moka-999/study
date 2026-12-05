@@ -25,45 +25,12 @@
  */
 #ifndef __DDR_POWER_H
 #define __DDR_POWER_H
-#include "hal_if.h"
-#include "tps62868.h"
-#include <stdint.h>
-
-#define DDR_RAIL_VDD1   0
-#define DDR_RAIL_VDD2   1
-#define DDR_RAIL_VDDQ   2
-#define DDR_RAIL_COUNT  3
+#include "ddr_voltage.h"
 
 #define DDR_RAIL_MASK_VDD1  (1u << 0)
 #define DDR_RAIL_MASK_VDD2  (1u << 1)
 #define DDR_RAIL_MASK_VDDQ  (1u << 2)
 #define DDR_RAIL_MASK_ALL   (DDR_RAIL_MASK_VDD1 | DDR_RAIL_MASK_VDD2 | DDR_RAIL_MASK_VDDQ)
-
-/* 各轨默认目标电压 (mV) */
-#define DDR_VDD1_DEFAULT_MV  1800
-#define DDR_VDD2_DEFAULT_MV  1100
-#define DDR_VDDQ_DEFAULT_MV  600
-
-/*
- * TPS寄存器的物理可写范围。VDD1使用×2器件，原生分辨率为10mV；
- * VDD2/VDDQ使用×1器件，原生分辨率为5mV。上层steps直接使用各轨原生步进。
- * 这些上限是“芯片能写”而不是“DDR安全”上限，极端值可能永久损坏被测器件。
- */
-#define DDR_VDD1_STEP_MV         10
-#define DDR_VDDX_STEP_MV         5
-#define DDR_VDD1_WRITABLE_MIN_MV 800
-#define DDR_VDD1_WRITABLE_MAX_MV 3350
-#define DDR_VDDX_WRITABLE_MIN_MV 400
-#define DDR_VDDX_WRITABLE_MAX_MV 1675
-
-/*
- * 被测器件类型只影响VDDQ标称值：LPDDR4为1.1V，LPDDR4X为0.6V。
- * VDD1/VDD2分别保持1.8V/1.1V。
- */
-typedef enum {
-    DDR_MEMORY_LPDDR4 = 0,
-    DDR_MEMORY_LPDDR4X,
-} ddr_memory_type_t;
 
 /**
  * @brief 绑定三轨总线，清STATUS并直接写入保存的训练目标及最快ramp。
@@ -93,19 +60,6 @@ int  ddr_power_select_memory_type(ddr_memory_type_t type);
  */
 int ddr_power_configure_training(ddr_memory_type_t type,
                                  const uint16_t mv[DDR_RAIL_COUNT]);
-
-/**
- * @brief 按各轨原生步进计算标称值加档位后的目标，检查能否精确编码。
- * @param[in] type DDR_MEMORY_LPDDR4或DDR_MEMORY_LPDDR4X。
- * @param[in] steps 非NULL、至少3项，顺序为VDD1/VDD2/VDDQ，每档分别10/5/5mV。
- *                 0为标称值，正数升压、负数降压，不在当前电压上累加。
- * @param[out] mv 非NULL、至少3项，单位mV；失败时可能已部分或全部写入。
- * @return IF_OK三个目标可写；IF_ERR参数、算术范围或编码步进不合法。
- * @note 纯计算，不写硬件；TPS可写范围不代表DDR安全范围。
- */
-int  ddr_power_build_step_targets(ddr_memory_type_t type,
-                                  const int16_t steps[DDR_RAIL_COUNT],
-                                  uint16_t mv[DDR_RAIL_COUNT]);
 
 /**
  * @brief 按当前内存类型计算并同步应用三轨原生档位。

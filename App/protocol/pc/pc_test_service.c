@@ -1,4 +1,5 @@
 #include "pc_test_service.h"
+#include "pc_command_response.h"
 #include "pc_site_control.h"
 #include "pc_shmoo.h"
 #include "handoff_mcu.h"
@@ -194,35 +195,16 @@ void pc_test_chip_info_sent(void)
     if (s_round_active && s_chip_info_state == CHIP_INFO_SENDING) s_chip_info_state = CHIP_INFO_SENT;
 }
 
-/* status区分受理、启动完成和业务失败；error非NULL绝不等价于内存算法FAIL。 */
-static int operation_response(uint16_t command, const uint32_t *index, uint32_t sequence,
-    const char *status, const char *error, pc_dispatch_response_t *response)
-{
-    if (!response) return PC_DISPATCH_ERROR;
-    response->request_command = command;
-    cJSON *body = cJSON_CreateObject();
-    int result = PC_DISPATCH_ERROR;
-    int has_index = command == PC_COMMAND_START_TEST || command == PC_COMMAND_PARA_START || command == PC_COMMAND_SLT_START;
-    if (body && cJSON_AddNumberToObject(body, "requestCommandId", command) &&
-        (!has_index || (index ? cJSON_AddNumberToObject(body, "algorithmIndex", *index)
-                             : cJSON_AddNullToObject(body, "algorithmIndex"))) &&
-        cJSON_AddStringToObject(body, "status", status) &&
-        (!error || cJSON_AddStringToObject(body, "errorCode", error)))
-        result = pack(PC_COMMAND_COMMAND_RESP, sequence, body, response);
-    cJSON_Delete(body);
-    return result;
-}
-
 static int command_status_response(uint16_t command, uint32_t sequence, uint32_t index,
     const char *status, const char *error, pc_dispatch_response_t *response)
 {
-    return operation_response(command, &index, sequence, status, error, response);
+    return pc_command_reply(command, sequence, status, error, &index, response);
 }
 
 static int slt_status_response(uint32_t sequence, const char *status,
     const char *error, pc_dispatch_response_t *response)
 {
-    return operation_response(PC_COMMAND_SLT_START, NULL, sequence, status, error, response);
+    return pc_command_reply(PC_COMMAND_SLT_START, sequence, status, error, NULL, response);
 }
 
 /* 只更新显示，不控制加热；调用前已校验完整失败清单，不逐芯片驱动GPIO。 */
@@ -270,11 +252,11 @@ pc_dispatch_result_t pc_test_round_begin(uint32_t sequence, pc_dispatch_response
     const char *error = NULL;
     if (s_round_active || pc_test_service_busy() || pc_power_service_busy() || handoff_mcu_busy())
         error = "busy";
-    int result = operation_response(PC_COMMAND_ROUND_BEGIN, NULL, sequence,
-        error ? "failed" : "completed", error, response);
+    int result = pc_command_reply(PC_COMMAND_ROUND_BEGIN, sequence,
+        error ? "failed" : "completed", error, NULL, response);
     if (error || result != PC_DISPATCH_RESPONSE_READY) return result;
     if (set_round_lights(0U, 1) != HAL_OK)
-        return operation_response(PC_COMMAND_ROUND_BEGIN, NULL, sequence, "failed", "executionFailed", response);
+        return pc_command_reply(PC_COMMAND_ROUND_BEGIN, sequence, "failed", "executionFailed", NULL, response);
     s_round_active = 1U;
     s_round_offline = false;
     s_chip_info_state = CHIP_INFO_WAIT_BOOT;
@@ -288,11 +270,11 @@ pc_dispatch_result_t pc_test_round_end(uint32_t failed_mask,
     const char *error = NULL;
     if (failed_mask >> RESULT_LED_TARGET_COUNT) error = "invalidArgument";
     else if (!s_round_active) error = "invalidState";
-    int result = operation_response(PC_COMMAND_ROUND_END, NULL, sequence,
-        error ? "failed" : "completed", error, response);
+    int result = pc_command_reply(PC_COMMAND_ROUND_END, sequence,
+        error ? "failed" : "completed", error, NULL, response);
     if (error || result != PC_DISPATCH_RESPONSE_READY) return result;
     if (set_round_lights(failed_mask, 0) != HAL_OK)
-        return operation_response(PC_COMMAND_ROUND_END, NULL, sequence, "failed", "executionFailed", response);
+        return pc_command_reply(PC_COMMAND_ROUND_END, sequence, "failed", "executionFailed", NULL, response);
     /* 已掉电且业务空闲时可直接完成；其余情况把启动、算法或SLT交给同一停机流程。 */
     int stopping = s_test.active || pc_power_service_busy() || handoff_mcu_busy() ||
                    pwr_ctrl_get_state() != PWR_CTRL_STATE_OFF;
@@ -300,7 +282,7 @@ pc_dispatch_result_t pc_test_round_end(uint32_t failed_mask,
         error = begin_stop(STOP_FOR_ROUND);
         if (error) {
             (void)set_round_lights(0U, 1);
-            return operation_response(PC_COMMAND_ROUND_END, NULL, sequence, "failed", error, response);
+            return pc_command_reply(PC_COMMAND_ROUND_END, sequence, "failed", error, NULL, response);
         }
     } else pc_dispatch_discard_result();
     s_round_active = 0U;
@@ -646,8 +628,8 @@ pc_dispatch_result_t pc_test_shmoo_start(const cJSON *root, uint32_t sequence,
         error = "busy";
     else
         error = pc_shmoo_parse(root, &s_shmoo.plan);
-    int ready = operation_response(PC_COMMAND_SHMOO_START, NULL, sequence,
-        error ? "failed" : "accepted", error, response);
+    int ready = pc_command_reply(PC_COMMAND_SHMOO_START, sequence,
+        error ? "failed" : "accepted", error, NULL, response);
     if (error || ready != PC_DISPATCH_RESPONSE_READY) return ready;
 
 #if defined(B1_RK_UART)
@@ -655,7 +637,7 @@ pc_dispatch_result_t pc_test_shmoo_start(const cJSON *root, uint32_t sequence,
     monitor_voltage_cal_freeze(1);
 #endif
     error = start_shmoo_point();
-    if (error) return operation_response(PC_COMMAND_SHMOO_START, NULL, sequence, "failed", error, response);
+    if (error) return pc_command_reply(PC_COMMAND_SHMOO_START, sequence, "failed", error, NULL, response);
     s_test.kind = &s_shmoo_kind;
     s_shmoo.completed_points = 0U;
     s_test.name = s_shmoo.plan.algorithm->name;
@@ -711,8 +693,8 @@ static int poll_shmoo(uint32_t sequence, pc_dispatch_response_t *response)
         s_shmoo.phase = SHMOO_ABORTED;
     }
     if (s_shmoo.phase == SHMOO_ABORTED) {
-        int ready = operation_response(PC_COMMAND_SHMOO_START, NULL, sequence,
-            "failed", s_shmoo.error, response);
+        int ready = pc_command_reply(PC_COMMAND_SHMOO_START, sequence,
+            "failed", s_shmoo.error, NULL, response);
         if (ready != PC_DISPATCH_RESPONSE_READY) return 0;
         s_shmoo.phase = SHMOO_IDLE;
         s_test.active = s_test.owner_connected = 0U;
@@ -1069,8 +1051,8 @@ static int poll_stop(uint32_t sequence, pc_dispatch_response_t *response)
         if (!response) return 0;
         stop_owner_t owner = (s_stop.replies & STOP_FOR_TEST) ? STOP_FOR_TEST : STOP_FOR_ROUND;
         uint16_t command = owner == STOP_FOR_TEST ? PC_COMMAND_STOP_TEST : PC_COMMAND_ROUND_END;
-        result = operation_response(command, NULL, sequence,
-            s_stop.error ? "failed" : "completed", s_stop.error, response);
+        result = pc_command_reply(command, sequence,
+            s_stop.error ? "failed" : "completed", s_stop.error, NULL, response);
         if (result != PC_DISPATCH_RESPONSE_READY) return 0;
         s_stop.replies &= (uint8_t)~owner;
         if (s_stop.replies & pc_replies) return result;

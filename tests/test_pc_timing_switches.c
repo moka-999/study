@@ -1,8 +1,70 @@
-/* 复用既有PC/电源/队列夹具；只替换本次入口，正式解析、编排和RK频率快照均用实际C。 */
-#define test_main pc_service_baseline_main
-#include "../../test/tests/test_pc_rk_service.c"
-#undef test_main
+#include "support/pc_business_fixture.h"
 #include "board_rk_config.h"
+
+static void round_end(void)
+{
+    pc_dispatch_response_t response;
+    CHECK(dispatch(PC_COMMAND_ROUND_END, "{\"failChips\":[]}", 83, &response) == PC_DISPATCH_NO_RESPONSE);
+    CHECK(stop_requested);
+    step_power(0);
+    mock_power_state = PWR_CTRL_STATE_OFF;
+    stop_ready = 1;
+    step_power(10);
+    CHECK(pc_dispatch_next_response(83, &response) == PC_DISPATCH_RESPONSE_READY);
+    cJSON *body = decode(&response, PC_COMMAND_COMMAND_RESP, 83);
+    number_is(body, "requestCommandId", PC_COMMAND_ROUND_END);
+    string_is(body, "status", "completed");
+    cJSON_Delete(body);
+}
+
+static void inject(rk_response_status_t status, uint64_t address)
+{
+    inject_mask(status, address != 0U, address, 0U);
+}
+
+static void pass_result(void)
+{
+    pc_dispatch_response_t response;
+    inject(RK_RESPONSE_COMPLETE, 0);
+    CHECK(pc_dispatch_next_response(84, &response) == PC_DISPATCH_RESPONSE_READY);
+    cJSON *body = decode(&response, PC_COMMAND_TEST_RESULT_REPORT, 84);
+    string_is(body, "algorithmName", "mats");
+    string_is(body, "siteId", site_label);
+    number_is(body, "algorithmIndex", 37);
+    const cJSON *dies = cJSON_GetObjectItemCaseSensitive(body, "testResults");
+    CHECK(cJSON_GetArraySize(dies) == 2);
+    for (int i = 0; i < 2; ++i) number_is(cJSON_GetArrayItem(dies, i), "testStatus", 1);
+    cJSON_Delete(body);
+    pc_dispatch_response_sent(response.command_id);
+    pc_dispatch_result_acked();
+    CHECK(!pc_dispatch_result_pending());
+}
+
+static void slt_finish_session(void)
+{
+    CHECK(handoff_test.prepared);
+    pc_dispatch_response_t response;
+    handoff_test.status = HANDOFF_SLT_RELEASED;
+    for (unsigned i = 0; i < 12 && pc_test_service_busy(); ++i) {
+        step_power(20);
+        CHECK(pc_dispatch_next_response(86, &response) == PC_DISPATCH_NO_RESPONSE);
+        if (mock_power_state == PWR_CTRL_STATE_WAIT_SECOND_RAIL_OFF) {
+            mock_power_state = PWR_CTRL_STATE_OFF;
+            handoff_test.reserved = 0;
+            handoff_test.prepared = 0;
+            handoff_test.status = HANDOFF_SLT_OFF_READY;
+        }
+    }
+    CHECK(!pc_test_service_busy() && mock_power_state == PWR_CTRL_STATE_OFF);
+}
+static void confirm_power(void)
+{
+    static uint64_t seq;
+    tlv_frame_t f = {.sequence = ++seq};
+    rk_link_ready_note_tx(f.sequence);
+    rk_link_ready_note_rx(&f);
+    startup_ready = 1;
+}
 
 static const char *const switch_timing_names[] = {
     "CASWriteLatency", "CASReadLatency", "tREFI", "tWR", "tRTP", "tRCD", "tRP",
@@ -81,7 +143,7 @@ static void switch_execute(uint16_t command, const char *frequency, int external
         readback_held = readback_arms != previous_arms && readback_waits == previous_waits;
         /* SLT关闭普通时序后不需要额外SPL心跳；FUNC/PARA原有ready门禁仍生效。 */
         if (mock_power_state == PWR_CTRL_STATE_ON && (command != PC_COMMAND_SLT_START || B1_RK_TIMING_ENABLE))
-            confirm_power(1);
+            confirm_power();
         step_power(20U);
         if (pc_dispatch_next_response(91U, &response)) {
             CHECK(!readback_held);
@@ -89,6 +151,11 @@ static void switch_execute(uint16_t command, const char *frequency, int external
             cJSON *body = decode(&response, PC_COMMAND_COMMAND_RESP, 91U);
             number_is(body, "requestCommandId", command);
             string_is(body, "status", "completed");
+            CHECK(!cJSON_GetObjectItemCaseSensitive(body, "errorCode"));
+            if (command == PC_COMMAND_SLT_START)
+                CHECK(cJSON_IsNull(cJSON_GetObjectItemCaseSensitive(body, "algorithmIndex")));
+            else
+                number_is(body, "algorithmIndex", 37U);
             cJSON_Delete(body);
             prepared = 1;
         }
@@ -118,8 +185,50 @@ static void switch_execute(uint16_t command, const char *frequency, int external
         cJSON *body = decode(&response, command == PC_COMMAND_PARA_START ? PC_COMMAND_PARA_RESULT :
                             PC_COMMAND_TEST_RESULT_REPORT, 92U);
         cJSON_Delete(body);
+        /* Drain/reconnect models only the TCP task's callbacks. A new PC sequence
+         * must carry the identical retained payload without resubmitting the RK job. */
+        pc_dispatch_response_t replay;
+        unsigned before_reconnect = queue_calls;
+        CHECK(pc_dispatch_result_pending());
+        pc_dispatch_response_sent(response.command_id);
+        CHECK(pc_dispatch_next_response(93, &replay) == PC_DISPATCH_NO_RESPONSE);
+        pc_dispatch_disconnected();
+        CHECK(pc_dispatch_next_response(1, &replay) == PC_DISPATCH_RESPONSE_READY);
+        cJSON_Delete(decode(&replay, response.command_id, 1));
+        CHECK(replay.length == response.length && replay.result_index == response.result_index);
+        CHECK(memcmp(replay.data + PC_PROTOCOL_HEADER_SIZE, response.data + PC_PROTOCOL_HEADER_SIZE,
+                     response.length - PC_PROTOCOL_HEADER_SIZE) == 0);
+        pc_dispatch_response_sent(replay.command_id);
+        pc_dispatch_result_acked();
+        CHECK(!pc_dispatch_result_pending() && queue_calls == before_reconnect);
     }
     CHECK(!pc_test_service_busy());
+}
+
+static void test_shmoo_rk_failure(void)
+{
+    const char *json = "{\"algorithmType\":\"functional\",\"algorithmName\":\"mats\",\"shmoo\":{"
+        "\"x\":{\"type\":\"vdd1\",\"min\":1800,\"max\":1800,\"step\":10},"
+        "\"y\":{\"type\":\"Freq\",\"min\":-1,\"max\":-1}}}";
+    configure_power();
+    unsigned before = queue_calls;
+    round_command(PC_COMMAND_SHMOO_START, json, "accepted", NULL);
+    pc_dispatch_response_t response;
+    for (unsigned step = 0; step < 20U && queue_calls == before; ++step) {
+        if (mock_power_state == PWR_CTRL_STATE_WAIT_FIRST_RAIL) mock_power_state = PWR_CTRL_STATE_ON;
+        if (mock_power_state == PWR_CTRL_STATE_ON) confirm_power();
+        step_power(20U);
+        CHECK(pc_dispatch_next_response(92U, &response) == PC_DISPATCH_NO_RESPONSE);
+    }
+    CHECK(queue_calls == before + 1U && queued_request.command_id == TEST_MATS_COMMAND);
+    inject_mask(RK_RESPONSE_TX_FAILED, 0U, 0U, 0U);
+    CHECK(pc_dispatch_next_response(93U, &response) == PC_DISPATCH_RESPONSE_READY);
+    cJSON *body = decode(&response, PC_COMMAND_COMMAND_RESP, 93U);
+    number_is(body, "requestCommandId", PC_COMMAND_SHMOO_START);
+    string_is(body, "status", "failed");
+    string_is(body, "errorCode", "txFailed");
+    CHECK(!cJSON_GetObjectItemCaseSensitive(body, "algorithmIndex"));
+    cJSON_Delete(body);
 }
 
 void test_main(void)
@@ -151,7 +260,7 @@ void test_main(void)
     readback_held = 0;
     CHECK(pc_dispatch_next_response(92U, &response) == 0 && queue_calls == previous_queue + 1U);
     CHECK(readback_arms == previous_arms && queued_request.command_id == TEST_MATS_COMMAND);
-    result_is(0U, NULL, site_label);
+    pass_result();
 
     char *external = switch_request(PC_COMMAND_START_TEST, "2133", 1);
     if (B1_RK_FREQ_ENABLE) {
@@ -171,6 +280,7 @@ void test_main(void)
     cJSON_free(bad_json);
     CHECK(queue_calls == before && !pc_test_service_busy());
     round_end();
+    test_shmoo_rk_failure();
     message("PASS: PC RK service timing switches, FUNC/PARA/SLT, 15 settings, default frequency, cold reuse and validation\n");
     finish(0U);
 }

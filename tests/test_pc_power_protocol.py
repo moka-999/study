@@ -122,14 +122,6 @@ def main() -> None:
             "0x0503未接入只读状态处理函数")
     require("{PC_COMMAND_POWER_STATUS_RESP, reject_response_command}" in dispatch,
             "PC反向发送0x0504必须按方向错误拒绝")
-    require("build_command_failure" in dispatch and
-            all(f'"{code}"' in dispatch for code in (
-                "invalidArgument", "invalidDirection",
-                "notSupported", "executionFailed")) and
-            '"requestCommandId"' in dispatch and '"status", "failed"' in dispatch,
-            "0x0006最小业务错误应答未完整实现")
-    require("if (!command_matched)" in dispatch and '"notSupported"' in dispatch,
-            "未知合法命令必须返回0x0006而不是静默丢弃")
     require(all(f'[{state}]' in dispatch and f'= "{wire}"' in dispatch
                 for state, wire in (
                     ("PWR_CTRL_STATE_OFF", "off"),
@@ -199,7 +191,7 @@ def main() -> None:
     require("monitor_request_training_power_on" not in dispatch and
             all(token in sequence for token in ("monitor_request_training_power_on",
                 "PC_POWER_REQUEST_OFF", "PC_POWER_WAIT_RK_READY", '"notReady"',
-                "valid_mv", "s_rk.begin", "s_rk.poll")) and
+                "s_rk.begin", "s_rk.poll")) and
             "s_config.min_mv" not in sequence and "s_config.max_mv" not in sequence,
             "训练上电须经独立编排/TPS网格校验/心跳就绪；DDR安全范围由PC确认")
     start_parser = (ROOT / "App/protocol/pc/pc_test_message.c").read_text(encoding="utf-8")
@@ -207,7 +199,7 @@ def main() -> None:
         "algorithmType", "algorithmName", "algorithmIndex", "power", "reboot", "bootMode",
         "memoryType", "vdd1", "vdd2", "vddq")),
         "0103完整启动请求字段未全部接入")
-    require("ddr_power_build_step_targets" in start_parser and "isfinite" in start_parser and
+    require("isfinite" in start_parser and
             "pc_test_start_read_index" in dispatch and "build_command_failure_with_index" in dispatch,
             "0103纯计算边界或合法index失败回带缺失")
     start_handler = dispatch.split("static pc_dispatch_result_t handle_start_test(", 1)[1].split("\n}", 1)[0]
@@ -236,15 +228,6 @@ def main() -> None:
             "u32 Seq必须在UINT32_MAX后自然回绕到0")
     require(json.loads(body) == {"powerState": "off"},
             "0x0504最小JSON格式错误")
-    error_body = b'{"requestCommandId":1283,"status":"failed","errorCode":"invalidArgument"}'
-    error_frame = build_wire_frame(0x0006, 2, error_body)
-    require(error_frame[10:12] == b"\x00\x06" and
-            json.loads(error_body)["requestCommandId"] == 0x0503,
-            "0x0006参数错误应答线格式错误")
-
-    completed = {"requestCommandId": 0x0509, "status": "completed"}
-    require(json.loads(json.dumps(completed)) == completed,
-            "0x0006 completed成功应答格式错误")
 
     ddr_config = json.loads(
         '{"memoryType":"LPDDR4X","vdd1":"1800",'

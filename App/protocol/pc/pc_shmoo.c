@@ -35,13 +35,11 @@ static int read_axis_value(const cJSON *object, const char *key, int64_t *value)
 
 static int rail_range_valid(const pc_shmoo_axis_t *axis)
 {
-    const int vdd1 = axis->field == DDR_RAIL_VDD1;
-    const unsigned min_mv = vdd1 ? DDR_VDD1_WRITABLE_MIN_MV : DDR_VDDX_WRITABLE_MIN_MV;
-    const unsigned max_mv = vdd1 ? DDR_VDD1_WRITABLE_MAX_MV : DDR_VDDX_WRITABLE_MAX_MV;
-    const unsigned quantum = vdd1 ? DDR_VDD1_STEP_MV : DDR_VDDX_STEP_MV;
-    if (axis->min < min_mv || axis->max > max_mv || (axis->min - min_mv) % quantum) return 0;
+    const ddr_voltage_rail_t *rail = &ddr_voltage_rails[axis->field];
+    if (axis->max > rail->max_mv ||
+        ddr_voltage_code(axis->field, (uint16_t)axis->min) < 0) return 0;
     /* max是上限。只有生成第二个坐标时，step才会施加到TPS。 */
-    return axis->step > axis->max - axis->min || axis->step % quantum == 0U;
+    return axis->step > axis->max - axis->min || axis->step % rail->step_mv == 0U;
 }
 
 /* Y轴只用上下限。把命中的连续表项转换为步长1的索引区间，复用逐点遍历。 */

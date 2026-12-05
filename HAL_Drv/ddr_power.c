@@ -14,19 +14,9 @@
 
 /* 三路实例：地址按预期VSET贴装定义；启动值不等于本次训练目标。 */
 static tps62868_t _ddr[3] = {
-    /* VDD1：TPS628692A，56.2kΩ，电压倍率2。 */ { .bus = NULL, .addr = TPS62868_ADDR_VDD1, .factor_x10 = TPS62868_FACTOR_2X0 },
-    /* VDD2：TPS628681A，2134版原理图为86.6kΩ，电压倍率1。 */ { .bus = NULL, .addr = TPS62868_ADDR_VDD2, .factor_x10 = TPS62868_FACTOR_1X0 },
-    /* VDDQ：TPS628681A，15.4kΩ，电压倍率1。 */ { .bus = NULL, .addr = TPS62868_ADDR_VDDQ, .factor_x10 = TPS62868_FACTOR_1X0 },
-};
-
-static const uint16_t _nominal_mv[2][DDR_RAIL_COUNT] = {
-    [DDR_MEMORY_LPDDR4]  = {1800U, 1100U, 1100U},
-    [DDR_MEMORY_LPDDR4X] = {1800U, 1100U,  600U},
-};
-
-/* steps按轨换算；每增加1档，恰好增加一个TPS电压寄存器码。 */
-static const uint16_t _step_mv[DDR_RAIL_COUNT] = {
-    DDR_VDD1_STEP_MV, DDR_VDDX_STEP_MV, DDR_VDDX_STEP_MV
+    /* VDD1：TPS628692A，56.2kΩ，电压倍率2。 */ { .bus = NULL, .addr = TPS62868_ADDR_VDD1, .factor_x10 = DDR_VDD1_FACTOR_X10 },
+    /* VDD2：TPS628681A，2134版原理图为86.6kΩ，电压倍率1。 */ { .bus = NULL, .addr = TPS62868_ADDR_VDD2, .factor_x10 = DDR_VDDX_FACTOR_X10 },
+    /* VDDQ：TPS628681A，15.4kΩ，电压倍率1。 */ { .bus = NULL, .addr = TPS62868_ADDR_VDDQ, .factor_x10 = DDR_VDDX_FACTOR_X10 },
 };
 
 static ddr_memory_type_t _memory_type = DDR_MEMORY_LPDDR4X;
@@ -65,55 +55,20 @@ static int _set_one(uint8_t rail, uint16_t mv)
     return IF_OK;
 }
 
-static int _targets_are_writable(const uint16_t mv[DDR_RAIL_COUNT])
-{
-    if (!mv) return 0;
-
-    /*
-     * 此处只校验TPS是否能精确编码。测试会故意超出DDR工作区，
-     * 因此不再使用JESD建议值或三路相对电压拦截。
-     */
-    return mv[DDR_RAIL_VDD1] >= DDR_VDD1_WRITABLE_MIN_MV &&
-           mv[DDR_RAIL_VDD1] <= DDR_VDD1_WRITABLE_MAX_MV &&
-           (mv[DDR_RAIL_VDD1] % DDR_VDD1_STEP_MV) == 0U &&
-           mv[DDR_RAIL_VDD2] >= DDR_VDDX_WRITABLE_MIN_MV &&
-           mv[DDR_RAIL_VDD2] <= DDR_VDDX_WRITABLE_MAX_MV &&
-           ((mv[DDR_RAIL_VDD2] - DDR_VDDX_WRITABLE_MIN_MV) % DDR_VDDX_STEP_MV) == 0U &&
-           mv[DDR_RAIL_VDDQ] >= DDR_VDDX_WRITABLE_MIN_MV &&
-           mv[DDR_RAIL_VDDQ] <= DDR_VDDX_WRITABLE_MAX_MV &&
-           ((mv[DDR_RAIL_VDDQ] - DDR_VDDX_WRITABLE_MIN_MV) % DDR_VDDX_STEP_MV) == 0U;
-}
-
-int ddr_power_build_step_targets(ddr_memory_type_t type,
-                                 const int16_t steps[DDR_RAIL_COUNT],
-                                 uint16_t mv[DDR_RAIL_COUNT])
-{
-    if (!steps || !mv || (uint32_t)type > DDR_MEMORY_LPDDR4X)
-        return IF_ERR;
-
-    for (uint8_t rail = 0U; rail < DDR_RAIL_COUNT; rail++) {
-        int32_t target = (int32_t)_nominal_mv[type][rail] +
-                         (int32_t)steps[rail] * _step_mv[rail];
-        if (target < 0 || target > UINT16_MAX) return IF_ERR;
-        mv[rail] = (uint16_t)target;
-    }
-    return _targets_are_writable(mv) ? IF_OK : IF_ERR;
-}
-
 int ddr_power_select_memory_type(ddr_memory_type_t type)
 {
     if ((uint32_t)type > DDR_MEMORY_LPDDR4X) return IF_ERR;
 
     /* 兼容旧的“只选择类型”入口：显式撤销自定义训练值，恢复该类型标称值。 */
-    (void)ddr_power_configure_training(type, _nominal_mv[type]);
-    memcpy(_mv, _nominal_mv[type], sizeof(_mv));
+    (void)ddr_power_configure_training(type, ddr_voltage_nominal_mv[type]);
+    memcpy(_mv, ddr_voltage_nominal_mv[type], sizeof(_mv));
     return IF_OK;
 }
 
 int ddr_power_configure_training(ddr_memory_type_t type,
                                  const uint16_t mv[DDR_RAIL_COUNT])
 {
-    if ((uint32_t)type > DDR_MEMORY_LPDDR4X || !_targets_are_writable(mv)) {
+    if ((uint32_t)type > DDR_MEMORY_LPDDR4X || !ddr_voltage_targets_valid(mv)) {
         return IF_ERR;
     }
 
@@ -177,7 +132,7 @@ int ddr_power_set(uint8_t rail_mask, const uint16_t *mv)
     for (uint8_t rail = 0U; rail < DDR_RAIL_COUNT; rail++) {
         if (rail_mask & (1U << rail)) candidate[rail] = mv[rail];
     }
-    if (!_targets_are_writable(candidate)) return IF_ERR;
+    if (!ddr_voltage_targets_valid(candidate)) return IF_ERR;
 
     /*
      * 三颗芯片无法原子改压。为尽量缩短常规拉偏时的不利过渡态：
@@ -246,7 +201,7 @@ uint16_t ddr_power_get_mv(uint8_t rail)
 
 const uint16_t *ddr_power_nominal_targets(void)
 {
-    const uint16_t *nominal = _nominal_mv[_memory_type];
+    const uint16_t *nominal = ddr_voltage_nominal_mv[_memory_type];
     return memcmp(_mv, nominal, sizeof(_mv)) == 0 ? nominal : NULL;
 }
 

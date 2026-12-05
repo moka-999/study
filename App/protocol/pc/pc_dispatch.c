@@ -6,6 +6,7 @@
 #include "handoff_mcu.h"
 
 #include "pc_command.h"
+#include "pc_command_response.h"
 #include "pc_request_schema.h"
 #include "pc_test_message.h"
 #include "pc_tester_info.h"
@@ -100,30 +101,9 @@ static pc_dispatch_result_t build_command_failure_with_index(
     const uint32_t *algorithm_index,
     pc_dispatch_response_t *response)
 {
-    cJSON *body = NULL;
-    char json[256] = {0};
-    pc_dispatch_result_t result;
-
     if (!request || !error_code) return PC_DISPATCH_ERROR;
-    response->request_command = request->command_id;
-    body = cJSON_CreateObject();
-    if (!body ||
-        !cJSON_AddNumberToObject(body, "requestCommandId", request->command_id) ||
-        !cJSON_AddStringToObject(body, "status", "failed") ||
-        !cJSON_AddStringToObject(body, "errorCode", error_code) ||
-        (algorithm_index && !cJSON_AddNumberToObject(body, "algorithmIndex", *algorithm_index)) ||
-        ((request->command_id == PC_COMMAND_SLT_START || request->command_id == PC_COMMAND_SLT_RESULT) &&
-         !cJSON_AddNullToObject(body, "algorithmIndex")) ||
-        !cJSON_PrintPreallocated(body, json, sizeof(json), 0)) {
-        cJSON_Delete(body);
-        return PC_DISPATCH_ERROR;
-    }
-
-    result = build_response(PC_COMMAND_COMMAND_RESP, mcu_tx_sequence,
-                            (const uint8_t *)json,
-                            (uint32_t)strlen(json), response);
-    cJSON_Delete(body);
-    return result;
+    return pc_command_reply(request->command_id, mcu_tx_sequence, "failed",
+                            error_code, algorithm_index, response);
 }
 
 /* 非测试命令没有算法计划项编号，保留既有错误响应合同。 */
@@ -158,26 +138,8 @@ static pc_dispatch_result_t build_command_status(
     const char *status,
     pc_dispatch_response_t *response)
 {
-    cJSON *body = NULL;
-    char json[192] = {0};
-    pc_dispatch_result_t result;
-
-    if (!request || !status) return PC_DISPATCH_ERROR;
-    response->request_command = request->command_id;
-    body = cJSON_CreateObject();
-    if (!body ||
-        !cJSON_AddNumberToObject(body, "requestCommandId", request->command_id) ||
-        !cJSON_AddStringToObject(body, "status", status) ||
-        !cJSON_PrintPreallocated(body, json, sizeof(json), 0)) {
-        cJSON_Delete(body);
-        return PC_DISPATCH_ERROR;
-    }
-
-    result = build_response(PC_COMMAND_COMMAND_RESP, mcu_tx_sequence,
-                            (const uint8_t *)json,
-                            (uint32_t)strlen(json), response);
-    cJSON_Delete(body);
-    return result;
+    if (!request) return PC_DISPATCH_ERROR;
+    return pc_command_reply(request->command_id, mcu_tx_sequence, status, NULL, NULL, response);
 }
 
 /* 同步控制已完成；异步电源请求则使用accepted并由PC继续查询状态。 */
@@ -197,28 +159,6 @@ static pc_dispatch_result_t build_command_accepted(
 {
     return build_command_status(request, mcu_tx_sequence,
                                 "accepted", response);
-}
-
-typedef struct {
-    const char *name;
-    uint8_t value;
-} named_value_t;
-
-static int read_named_value(const cJSON *root, const char *field,
-                            const named_value_t *table, size_t table_count,
-                            uint8_t *value)
-{
-    const cJSON *item = cJSON_GetObjectItemCaseSensitive(root, field);
-    if (!item || !value || !cJSON_IsString(item) || !item->valuestring)
-        return 0;
-
-    for (size_t i = 0U; i < table_count; i++) {
-        if (strcmp(item->valuestring, table[i].name) == 0) {
-            *value = table[i].value;
-            return 1;
-        }
-    }
-    return 0;
 }
 
 static int add_i32_array(cJSON *object, const char *name,
@@ -580,29 +520,6 @@ static pc_dispatch_result_t handle_reset_rk(
 #endif
 }
 
-static const named_value_t s_boot_mode_values[] = {
-    {"usbMaskrom", BOOT_MODE_USB_MASKROM},
-    {"sdCard",     BOOT_MODE_SD_CARD},
-    {"emmc",       BOOT_MODE_EMMC},
-    {"fspiM0",     BOOT_MODE_FSPI_M0},
-    {"fspiM1",     BOOT_MODE_FSPI_M1},
-    {"fspiM2",     BOOT_MODE_FSPI_M2},
-    {"emmcSd",     BOOT_MODE_EMMC_SD},
-};
-
-static const char *const s_boot_mode_names[] = {
-    [BOOT_MODE_USB_MASKROM] = "usbMaskrom",
-    [BOOT_MODE_SD_CARD]     = "sdCard",
-    [BOOT_MODE_EMMC]        = "emmc",
-    [BOOT_MODE_FSPI_M0]     = "fspiM0",
-    [BOOT_MODE_FSPI_M1]     = "fspiM1",
-    [BOOT_MODE_FSPI_M2]     = "fspiM2",
-    [BOOT_MODE_EMMC_SD]     = "emmcSd",
-};
-
-_Static_assert(sizeof(s_boot_mode_names) / sizeof(s_boot_mode_names[0]) ==
-               BOOT_MODE_COUNT, "PC Boot mode table must cover boot_mode_t");
-
 static pc_dispatch_result_t handle_set_boot_mode(
     const pc_protocol_frame_t *request,
     uint32_t mcu_tx_sequence,
@@ -610,16 +527,14 @@ static pc_dispatch_result_t handle_set_boot_mode(
     pc_dispatch_response_t *response)
 {
     monitor_boot_result_t result;
-    uint8_t mode;
-
-    if (!read_named_value(root, "bootMode", s_boot_mode_values,
-                          sizeof(s_boot_mode_values) /
-                          sizeof(s_boot_mode_values[0]), &mode)) {
+    boot_mode_t mode;
+    const cJSON *field = cJSON_GetObjectItemCaseSensitive(root, "bootMode");
+    if (pc_boot_mode_parse(cJSON_GetStringValue(field), &mode) != 0) {
         return build_command_failure(request, mcu_tx_sequence,
                                      "invalidArgument", response);
     }
 
-    result = pc_boot_set((boot_mode_t)mode);
+    result = pc_boot_set(mode);
     /* 参数/状态/锁忙拒绝未写DAC；成功或不确定的写失败才使旧启动配置失效。 */
     if (result != MONITOR_BOOT_ERR_PARAM && result != MONITOR_BOOT_ERR_STATE &&
         result != MONITOR_BOOT_ERR_BUSY)
@@ -662,14 +577,15 @@ static pc_dispatch_result_t handle_query_boot_mode(
         return build_command_failure(request, mcu_tx_sequence,
                                      "busy", response);
     }
-    if (load_result != MONITOR_BOOT_OK || mode >= BOOT_MODE_COUNT) {
+    const char *name = load_result == MONITOR_BOOT_OK ? pc_boot_mode_name(mode) : NULL;
+    if (!name) {
         return build_command_failure(request, mcu_tx_sequence,
                                      "executionFailed", response);
     }
 
     body = cJSON_CreateObject();
     if (!body ||
-        !cJSON_AddStringToObject(body, "bootMode", s_boot_mode_names[mode]) ||
+        !cJSON_AddStringToObject(body, "bootMode", name) ||
         !cJSON_AddNumberToObject(body, "targetMv", target_mv) ||
         !cJSON_PrintPreallocated(body, json, sizeof(json), 0)) {
         cJSON_Delete(body);

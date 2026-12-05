@@ -1,7 +1,4 @@
-/* 通过正式PC分发驱动010C；模拟电源、UART清理和GPIO端口，逐步确认应答时点。 */
-#define test_main pc_service_baseline_main
-#include "../../test/tests/test_pc_rk_service.c"
-#undef test_main
+#include "support/pc_business_fixture.h"
 #include "pc_site_control.h"
 #include "board_network_config.h"
 #include "rk_ddr_capacity.h"
@@ -15,6 +12,42 @@
 #define CLOSE_SITE SITE_BODY("false", "null")
 #define OPEN_FIRST SITE_BODY("true", ONLY_FIRST)
 #define OPEN_NEITHER SITE_BODY("true", "[" GROUP("0","[false]") "," GROUP("1","[false]") "]")
+
+static char *para_json(const char *type, const char *name, unsigned index)
+{
+    cJSON *body = cJSON_Parse(START_JSON);
+    CHECK(body);
+    CHECK(cJSON_ReplaceItemInObject(body, "algorithmType", cJSON_CreateString(type)));
+    CHECK(cJSON_ReplaceItemInObject(body, "algorithmName", cJSON_CreateString(name)));
+    CHECK(cJSON_ReplaceItemInObject(body, "algorithmIndex", cJSON_CreateNumber(index)));
+    char *json = cJSON_PrintUnformatted(body);
+    CHECK(json);
+    cJSON_Delete(body);
+    return json;
+}
+
+static void slt_complete(void)
+{
+    pc_dispatch_response_t response;
+    unsigned before = queue_calls;
+    int delivered = 0;
+    for (unsigned i = 0; i < 12; ++i) {
+        if (mock_power_state == PWR_CTRL_STATE_WAIT_FIRST_RAIL) mock_power_state = PWR_CTRL_STATE_ON;
+        if (mock_power_state == PWR_CTRL_STATE_WAIT_SECOND_RAIL_OFF) mock_power_state = PWR_CTRL_STATE_OFF;
+        step_power(20);
+        int ready = pc_dispatch_next_response(85, &response);
+        CHECK(ready >= 0);
+        if (ready) {
+            CHECK(!delivered);
+            cJSON *body = decode(&response, PC_COMMAND_COMMAND_RESP, 85);
+            number_is(body, "requestCommandId", PC_COMMAND_SLT_START);
+            string_is(body, "status", "completed");
+            cJSON_Delete(body);
+            delivered = 1;
+        }
+    }
+    CHECK(delivered && handoff_test.prepared && pc_test_service_busy() && queue_calls == before);
+}
 
 static void site_request(const char *json, const char *status, const char *error)
 {
@@ -124,6 +157,20 @@ void test_main(void)
     pc_dispatch_response_t response;
     power_fixture = 1;
     configure_power();
+    if (!B1_SERIAL_NET_KEEP_TCP) {
+        round_command(PC_COMMAND_SLT_START, SLT_START, "failed", "invalidState");
+        round_begin();
+        handoff_test.reserved = 99U;
+        round_command(PC_COMMAND_SLT_START, SLT_START, "failed", "busy");
+        CHECK(handoff_test.reserved == 99U);
+        handoff_test.reserved = 0;
+        round_command(PC_COMMAND_SLT_START, SLT_START, "failed", "notSupported");
+        step_power(20U);
+        no_reply();
+        CHECK(!power_on_calls && !queue_calls && !handoff_test.reserved && !pc_test_service_busy());
+        message("PASS: PC RK service exclusive 010A gate, busy owner and no side effects\n");
+        finish(0U);
+    }
     check_format();
     check_target_switches();
     /* DUT1灯被屏蔽时，FUNC仍产生含DUT1失败地址的两颗结果。 */
@@ -144,6 +191,8 @@ void test_main(void)
     number_is(cJSON_GetArrayItem(dies, 0), "testStatus", 1U);
     number_is(cJSON_GetArrayItem(dies, 1), "testStatus", 0U);
     cJSON_Delete(body);
+    pc_dispatch_response_sent(response.command_id);
+    CHECK(pc_dispatch_result_pending()); /* Peer has not acknowledged this result yet. */
 
     /* IDD在途关站丢弃尚未交付结果。下电途中开站只记住最新显示，不能提前就绪。 */
     char *para = para_json("parametric", "idd_2NS", 7U);
@@ -160,6 +209,7 @@ void test_main(void)
     } else {
         site_request(close_zero, "accepted", NULL);
     }
+    CHECK(!pc_dispatch_result_pending()); /* Accepted site close cancels the old result. */
     CHECK(!rk_ddr_capacity_snapshot().round_active && !rk_ddr_capacity_snapshot().has_completed);
     site_request(OPEN_FIRST, "accepted", NULL);
     check_disabled_commands();
@@ -174,7 +224,7 @@ void test_main(void)
 
     /* 开站后的下一项SLT按既有参数上电；EDK尚未RELEASE也能被关站抢占。 */
     round_command(PC_COMMAND_SLT_START, SLT_START, "accepted", NULL);
-    slt_complete(0);
+    slt_complete();
     CHECK(power_on_calls == 1U && handoff_test.reserved);
     unsigned off = power_off_calls;
     site_request(CLOSE_SITE, "accepted", NULL);

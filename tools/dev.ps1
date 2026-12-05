@@ -55,31 +55,16 @@ function Find-Python {
         if ($cached) { return $cached }
     }
 
-    $codexPython = Join-Path $env:USERPROFILE '.cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe'
-    if (Test-Path -LiteralPath $codexPython) { return $codexPython }
     $command = Get-Command python.exe -ErrorAction SilentlyContinue
     if ($command -and $command.Source -notlike '*\WindowsApps\*') { return $command.Source }
+    $codexPython = Join-Path $env:USERPROFILE '.cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe'
+    if (Test-Path -LiteralPath $codexPython) { return $codexPython }
 
     throw 'Python not found. Install Python 3 or add python.exe to PATH.'
 }
 
 if ($Task -eq 'flash' -and $ConfirmIdle -ne 'YES') { throw '请先停止RK/温控并断开PC；允许复位后加 -ConfirmIdle YES。' }
 $python = Find-Python
-if ($Task -eq 'check') {
-    # 都是离线检查，不打开串口、网络或调试器；缺失测试脚本必须报错。
-    foreach ($script in @('verify_project.py', 'test_pc_power_protocol.py',
-                          'test_manifest.py', 'test_legacy_flash.py')) {
-        & $python -B -X utf8 (Join-Path $repo "tests\$script")
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    }
-    $compiler = Find-BundledExe 'gnu-tools-for-stm32' 'arm-none-eabi-gcc.exe' 'CMAKE_C_COMPILER'
-    & $python -B -X utf8 (Join-Path $repo 'tests\verify_board_identity.py') --compiler $compiler
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    & $python -B -X utf8 (Join-Path $repo 'tests\verify_power_sequence.py') --compiler $compiler
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    exit 0
-}
-
 $ninja = Find-BundledExe 'ninja' 'ninja.exe' 'CMAKE_MAKE_PROGRAM'
 $cmake = Find-BundledExe 'cmake' 'cmake.exe' 'CMAKE_COMMAND'
 
@@ -126,6 +111,26 @@ Copy-Item -LiteralPath (Join-Path $buildDir 'b1.elf') -Destination $namedElf -Fo
 Write-Host "B1本地调试地址：${testIp}:8888；B2配置后仍可动态切换。"
 Write-Host "完整Boot+App：$(Join-Path $buildDir 'b1.elf')、$image"
 Write-Host "Debug 工具网络升级包：$(Join-Path $buildDir 'b1-app.ota')"
+if ($Task -eq 'check') {
+    function Invoke-Check([string]$script, [string[]]$options = @()) {
+        Write-Host "Running $script $options"
+        & $python -B -X utf8 (Join-Path $repo "tests/$script") @options
+        if ($LASTEXITCODE -ne 0) { throw "$script failed (exit $LASTEXITCODE)" }
+    }
+
+    Invoke-Check 'verify_project.py' @('--require-images', '--build-dir', $buildDir)
+    Invoke-Check 'verify_b1_ota_image.py' @($buildDir)
+    foreach ($script in @('test_pc_power_protocol.py', 'test_manifest.py', 'test_legacy_flash.py',
+                          'test_direct_flash.py', 'verify_b1_ota_boot.py', 'verify_boot_ip_record.py')) {
+        Invoke-Check $script
+    }
+    foreach ($script in @('verify_board_identity.py', 'verify_power_sequence.py', 'verify_pc_start_c.py',
+                          'verify_maintenance_app.py', 'verify_pac1934.py')) {
+        Invoke-Check $script @('--compiler', $compiler)
+    }
+    Invoke-Check 'verify_pc_business.py' @('--compiler', $compiler, '--all-configs')
+    Write-Host 'PASS: B1 firmware build, signed images and all offline checks'
+}
 if ($Task -eq 'flash') {
     $download = @('-B', '-X', 'utf8', (Join-Path $PSScriptRoot 'direct_flash.py'),
         '--image', $image, '--target', 'b1-h743', '--confirm-idle', 'YES',

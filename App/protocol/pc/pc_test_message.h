@@ -74,6 +74,9 @@ typedef struct pc_test_start_view {
 /** 将已定义的PC启动介质名称转为DAC业务枚举；0成功，-1无效，失败不改输出。 */
 int pc_boot_mode_parse(const char *name, boot_mode_t *mode);
 
+/** 返回协议中的固定名称；越界模式返回NULL，调用方无需释放。 */
+const char *pc_boot_mode_name(boot_mode_t mode);
+
 /* MCU准备上报给PC的一条芯片测试结果；本结构不拥有字符串，组包时复制。 */
 typedef struct {
     const char *site_id;       /* 辅助函数接受空串；业务有效性尚待冻结。 */

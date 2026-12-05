@@ -4,18 +4,28 @@
 #include <math.h>
 #include <string.h>
 
-static const char *const s_boot_modes[BOOT_MODE_COUNT] = {
+static const char *const s_boot_modes[] = {
     [BOOT_MODE_USB_MASKROM] = "usbMaskrom", [BOOT_MODE_SD_CARD] = "sdCard",
     [BOOT_MODE_EMMC] = "emmc", [BOOT_MODE_FSPI_M0] = "fspiM0",
     [BOOT_MODE_FSPI_M1] = "fspiM1", [BOOT_MODE_FSPI_M2] = "fspiM2",
     [BOOT_MODE_EMMC_SD] = "emmcSd"
 };
+_Static_assert(sizeof(s_boot_modes) / sizeof(s_boot_modes[0]) == BOOT_MODE_COUNT,
+               "PC Boot mode table must cover boot_mode_t");
+
+const char *pc_boot_mode_name(boot_mode_t mode)
+{
+    return (unsigned)mode < BOOT_MODE_COUNT ? s_boot_modes[mode] : NULL;
+}
 
 int pc_boot_mode_parse(const char *name, boot_mode_t *mode)
 {
     if (!name || !mode) return -1;
     for (unsigned i = 0U; i < BOOT_MODE_COUNT; ++i) {
-        if (strcmp(name, s_boot_modes[i]) == 0) { *mode = (boot_mode_t)i; return 0; }
+        if (s_boot_modes[i] && strcmp(name, s_boot_modes[i]) == 0) {
+            *mode = (boot_mode_t)i;
+            return 0;
+        }
     }
     return -1;
 }
@@ -144,7 +154,6 @@ pc_test_json_result_t pc_power_parse(const cJSON *root, const char **memory_type
 {
     static const char *const fields[] = {"memoryType", "vdd1", "vdd2", "vddq"};
     static const char *const types[] = {"LPDDR4", "LPDDR4X"};
-    static const uint16_t step_mv[] = {DDR_VDD1_STEP_MV, DDR_VDDX_STEP_MV, DDR_VDDX_STEP_MV};
     if (!root || !memory_type || !steps || !target_mv)
         return PC_TEST_JSON_ERROR_ARGUMENT;
     if (!has_required_fields(root, fields, sizeof(fields) / sizeof(fields[0])))
@@ -153,18 +162,17 @@ pc_test_json_result_t pc_power_parse(const cJSON *root, const char **memory_type
     if (!name) return PC_TEST_JSON_ERROR_FIELDS;
     ddr_memory_type_t type = strcmp(name, "LPDDR4") == 0 ? DDR_MEMORY_LPDDR4 : DDR_MEMORY_LPDDR4X;
     int16_t candidate_steps[DDR_RAIL_COUNT] = {0};
-    uint16_t nominal[DDR_RAIL_COUNT], candidate_mv[DDR_RAIL_COUNT], checked_mv[DDR_RAIL_COUNT];
-    if (ddr_power_build_step_targets(type, candidate_steps, nominal) != IF_OK)
-        return PC_TEST_JSON_ERROR_POWER_RANGE;
+    uint16_t candidate_mv[DDR_RAIL_COUNT];
     for (size_t rail = 0U; rail < DDR_RAIL_COUNT; ++rail) {
         pc_test_json_result_t result = read_required_mv(root, fields[rail + 1U], &candidate_mv[rail]);
         if (result != PC_TEST_JSON_OK) return result;
-        int32_t difference = (int32_t)candidate_mv[rail] - nominal[rail];
+        int32_t difference = (int32_t)candidate_mv[rail] - ddr_voltage_nominal_mv[type][rail];
+        const int32_t step_mv = ddr_voltage_rails[rail].step_mv;
         /* 内部继续使用既有档位接口；不能用整除把非整档电压悄悄取整。 */
-        if (difference % step_mv[rail] != 0) return PC_TEST_JSON_ERROR_POWER_RANGE;
-        candidate_steps[rail] = (int16_t)(difference / step_mv[rail]);
+        if (difference % step_mv != 0) return PC_TEST_JSON_ERROR_POWER_RANGE;
+        candidate_steps[rail] = (int16_t)(difference / step_mv);
     }
-    if (ddr_power_build_step_targets(type, candidate_steps, checked_mv) != IF_OK)
+    if (!ddr_voltage_targets_valid(candidate_mv))
         return PC_TEST_JSON_ERROR_POWER_RANGE;
     /* 三轨全部合法后才交付；这里只验证TPS编码，不操作硬件或批准安全电压。 */
     memcpy(steps, candidate_steps, sizeof(candidate_steps));
@@ -281,8 +289,9 @@ static pc_test_json_result_t parse_start(const cJSON *root,
         *view = candidate;
         return PC_TEST_JSON_OK;
     }
-    candidate.boot_mode = read_name(root, "bootMode", s_boot_modes, BOOT_MODE_COUNT);
-    if (!candidate.boot_mode)
+    boot_mode_t mode;
+    candidate.boot_mode = cJSON_GetStringValue(boot);
+    if (pc_boot_mode_parse(candidate.boot_mode, &mode) != 0)
         return PC_TEST_JSON_ERROR_FIELDS;
     result = pc_power_parse(power, &candidate.memory_type, candidate.power_steps, candidate.target_mv);
     if (result != PC_TEST_JSON_OK) return result;

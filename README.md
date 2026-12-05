@@ -12,7 +12,7 @@ Gitea 默认分支为 `app-b1`，保留以下三个开发入口：
 | `bootloader` | `D:/pro/bootloader` | 独立 Bootloader 历史工程及维护工具，不替代 B1 当前的精简 Boot |
 | `codex/b1-tlv` | `D:/pro/b1_tlv` | B1 手动 TLV 透传特化工程，与主工程分别构建 |
 
-本版 B1 的 `010C` 和 RK 时序开关回归使用同级 `test` 目录中的测试工具。该归档同时包含 V2 工程、共用离线测试和 EDK 联调资料。[archive/app-v2-20261120](http://192.168.1.122:3000/LILIHONG/stm32h743/src/tag/archive/app-v2-20261120)
+本版 B1 的 `010C` 和 RK 时序开关回归由仓库内的 `tests/verify_pc_business.py` 执行。`tests/support/` 包含 QEMU 启动、链接脚本和板级替身。历史 V2 工程及 EDK 联调资料见[归档](http://192.168.1.122:3000/LILIHONG/stm32h743/src/tag/archive/app-v2-20261120)。
 
 ## 当前整合状态
 
@@ -33,12 +33,16 @@ PC双方发送Seq独立递增、ServiceID固定0的合同已接入：每条连�
 
 ## 构建与检查
 
-在 VS Code 打开本 B1 文件夹。调试地址由 `B1_TEST_IP` 指定，默认 `192.168.1.205`。修改并保存后按 **Ctrl+Shift+B**，在 `build/standalone/Debug/` 取 `b1.elf` 和 `b1.bin`。本地使用 /24，网关为同网段的 .1，端口为 8888。[网络配置](Core/Inc/board_network_config.h)
+在 VS Code 打开本 B1 文件夹。调试地址由 `B1_TEST_IP` 指定，默认 `192.168.1.209`。修改并保存后按 **Ctrl+Shift+B**，在 `build/standalone/Debug/` 取 `b1.elf` 和 `b1.bin`。本地使用 /24，网关为同网段的 .1，端口为 8888。[网络配置](Core/Inc/board_network_config.h)
+
+Windows 全量离线验收需要 PowerShell、Python 3.10+、CMake 3.22+、Ninja、GNU Arm 工具链（含 newlib 和 semihosting 库）、主机 GCC（如 MinGW-w64）及支持 `mps2-an500` 的 `qemu-system-arm`。将工具的可执行目录加入 PATH，在仓库根目录运行以下命令。
 
 ```powershell
+python -m pip install cryptography
 .\tools\dev.ps1 check
-.\tools\dev.ps1 build
 ```
+
+`check` 先构建 Boot＋App，再校验 ELF、合并 BIN 和 OTA 签名，运行 Python 合同检查、主机 C 测试和 QEMU 业务用例。必跑项失败会中止并返回非零。只需编译时运行 `.\tools\dev.ps1 build`。资源对照、协议字段和覆盖范围见[第一批验收记录](docs/acceptance_batch1.md)。
 
 产物为`build/standalone/Debug/b1.elf`、`b1.bin`、`b1.manifest.json`及76字节`b1.version.bin`；可选Release。build/check不操作设备，flash才连接并复位MCU。
 

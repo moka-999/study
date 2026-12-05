@@ -170,6 +170,11 @@ ssize_t lwip_send(int fd, const void *data, size_t n, int flags)
 {
     const uint8_t *b = data;
     EXPECT(fd == 12 && !flags && n > 18 && n - 18 < sizeof(wire_json));
+    uint32_t length = ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) | ((uint32_t)b[2] << 8) | b[3];
+    const uint8_t version_flag_service[] = {0, 1, 0, 8, 0, 0};
+    const uint8_t sequence_reserved[] = {0, 0, 0, 1, 0, 0};
+    EXPECT(length == n && memcmp(b + 4, version_flag_service, sizeof(version_flag_service)) == 0);
+    EXPECT(memcmp(b + 12, sequence_reserved, sizeof(sequence_reserved)) == 0);
     ++sends;
     wire_command = (uint16_t)((b[10] << 8) | b[11]);
     memcpy(wire_json, b + 18, n - 18);
@@ -184,11 +189,27 @@ static void request(const char *json, uint16_t expected, const char *value)
     EXPECT(respond(12, &f, 1U) == 0);
     EXPECT(wire_command == expected);
     EXPECT(strstr(wire_json, value) != NULL);
+    if (expected == PC_COMMAND_COMMAND_RESP) {
+        cJSON *body = cJSON_Parse(wire_json);
+        EXPECT(body && cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(body, "requestCommandId")) == f.command_id);
+        EXPECT(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(body, "status")), "failed") == 0);
+        EXPECT(!cJSON_GetObjectItemCaseSensitive(body, "algorithmIndex"));
+        cJSON_Delete(body);
+    }
 }
 
 void test_main(void)
 {
     pc_json_configure_allocator(allocate, discard);
+    /* An SLT command on the maintenance port is an unsupported command without a schedule index. */
+    pc_protocol_frame_t slt = {.command_id = PC_COMMAND_SLT_START, .json = (const uint8_t *)"{}", .json_length = 2U};
+    EXPECT(respond(12, &slt, 1U) == 0 && wire_command == PC_COMMAND_COMMAND_RESP);
+    cJSON *failure = cJSON_Parse(wire_json);
+    EXPECT(failure && cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(failure, "requestCommandId")) == slt.command_id);
+    EXPECT(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(failure, "errorCode")), "notSupported") == 0);
+    EXPECT(!cJSON_GetObjectItemCaseSensitive(failure, "algorithmIndex"));
+    cJSON_Delete(failure);
+    sends = 0;
     const char *id = "0000000000000000000000000000000000000000000000000000000000000000";
     char payload[420], header[173];
     memset(header, 'A', 171);
