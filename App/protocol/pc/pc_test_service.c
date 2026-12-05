@@ -15,6 +15,7 @@
 #include "app_clock.h"
 #include "b2_service.h"
 #include "monitor_task.h"
+#include "hal_if.h"
 #include "log_console.h"
 #include <string.h>
 #include <stdio.h>

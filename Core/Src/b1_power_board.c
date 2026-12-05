@@ -3,6 +3,7 @@
 #include "app_clock.h"
 #include "main.h"
 #include "monitor_task.h"
+#include "ddr_power.h"
 #if defined(B1_RK_UART)
 #include "pc_trace.h"
 #include "rk_task_control.h"

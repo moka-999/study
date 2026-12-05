@@ -1,5 +1,5 @@
 #include "pc_test_message.h"
-#include "ddr_power.h"
+#include "ddr_voltage.h"
 #include "idd_stats.h"
 #include <math.h>
 #include <string.h>

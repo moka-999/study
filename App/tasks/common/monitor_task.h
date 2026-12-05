@@ -4,8 +4,9 @@
 
 #include "monitor_snapshot.h"
 #include "idd_stats.h"
-#include "mcp4725.h"
-#include "pwr_ctrl.h"
+#include "boot_mode.h"
+#include "ddr_voltage.h"
+#include "pwr_ctrl_state.h"
 #include <stdint.h>
 
 /* 执行算法和扫描期间由业务任务传 1 冻结学习，恢复空闲传 0。重复设置无副作用。 */

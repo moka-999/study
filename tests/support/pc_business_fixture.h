@@ -8,6 +8,7 @@
 #include "pc_power_service.h"
 #include "pc_tester_info.h"
 #include "monitor_task.h"
+#include "ddr_power.h"
 #include "rk_link.h"
 #include "rk_task_control.h"
 #include "rk_ddr_capacity.h"

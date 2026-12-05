@@ -5,7 +5,7 @@
 #include "cJSON.h"
 #include "pc_command.h"
 #include "test_types.h"
-#include "mcp4725.h"
+#include "boot_mode.h"
 #include <stddef.h>
 #include <stdint.h>
 

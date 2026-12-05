@@ -19,12 +19,17 @@ def main():
     # -MM follows transitive includes. Even an apparently portable first-party header
     # must not expose a wire response, a task handle, a socket or a board switch.
     flags = ["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", *["-I" + d for d in INCLUDES]]
-    forbidden = {"cJSON.h", "pc_dispatch.h", "pc_test_service.h", "pc_test_message.h",
-                 "FreeRTOS.h", "sockets.h", "main.h"}
+    forbidden = {"cJSON.h", "pc_dispatch.h", "pc_response.h", "pc_command_response.h",
+                 "pc_test_service.h", "pc_test_message.h", "FreeRTOS.h", "sockets.h", "main.h"}
     for source in SOURCES:
         dependencies = subprocess.check_output([*flags, "-MM", source], cwd=ROOT, text=True)
         names = {Path(word).name for word in dependencies.replace("\\\n", " ").split()}
-        leaks = sorted(name for name in names if name in forbidden or name.startswith("board_"))
+        # The voltage rule implementation owns the B1 rail table. Its public
+        # header and all application services must remain independent of that table.
+        board_headers = {name for name in names if name.startswith(("board_", "b1_"))}
+        if source == "HAL_Drv/ddr_voltage.c":
+            board_headers.discard("b1_ddr_config.h")
+        leaks = sorted((names & forbidden) | board_headers)
         if leaks:
             raise SystemExit(f"{source} imports platform or wire types: {leaks}")
     subprocess.run([*flags, "-fsyntax-only", *SOURCES], cwd=ROOT, check=True)

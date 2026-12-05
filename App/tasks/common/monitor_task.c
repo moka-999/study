@@ -13,6 +13,7 @@
 #include "task_watchdog.h"
 #include "board_interfaces.h"
 #include "mcp4725.h"
+#include "pwr_ctrl.h"
 #include "FreeRTOS.h"
 #include "semphr.h"
 #include "task.h"

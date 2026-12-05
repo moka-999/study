@@ -14,7 +14,7 @@
 #include "b1_maintenance.h"
 #include "log_console.h"
 #include "monitor_task.h"
-#include "pac1934.h"
+#include "ddr_power.h"
 #include "result_led.h"
 #include <math.h>
 #include <stddef.h>

@@ -1,4 +1,5 @@
 #include "console_test_commands.h"
+#include "hal_if.h"
 #include "log_console.h"
 #include "pc_test_message.h"
 #include "test_execution.h"
