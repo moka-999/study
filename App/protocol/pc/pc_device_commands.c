@@ -7,24 +7,6 @@
 #include "monitor_task.h"
 #include <string.h>
 
-#if defined(ENABLE_V2_POWER_SIMULATION) && ENABLE_V2_POWER_SIMULATION
-#include "v2_power_sim.h"
-/* 仅替换本文件的电源/测量依赖；正式监测任务、真实RK及Flash不变。 */
-#define pc_power_state v2_power_sim_state
-#define pc_power_on v2_power_sim_on
-#define pc_boot_set v2_power_sim_set_boot
-#define pc_boot_get v2_power_sim_get_boot
-#define pc_ddr_set v2_power_sim_set_ddr
-#define pc_sample_get v2_power_sim_latest
-#else
-#define pc_power_state pwr_ctrl_get_state
-#define pc_power_on monitor_request_power_on
-#define pc_boot_set monitor_set_boot_mode
-#define pc_boot_get monitor_get_boot_mode
-#define pc_ddr_set monitor_apply_ddr_config
-#define pc_sample_get monitor_get_latest
-#endif
-
 static int add_i32_array(cJSON *object, const char *name, const int32_t values[MEMORY_MONITOR_RAIL_COUNT])
 {
     cJSON *array = cJSON_AddArrayToObject(object, name);
@@ -97,10 +79,7 @@ pc_dispatch_result_t pc_device_handle_query_power_status(const pc_protocol_frame
     (void)root;
 
     body = cJSON_CreateObject();
-    if (!body || !cJSON_AddStringToObject(body, "powerState", power_state_name(pc_power_state())) ||
-#if defined(ENABLE_V2_POWER_SIMULATION) && ENABLE_V2_POWER_SIMULATION
-        !cJSON_AddNumberToObject(body, "powerCycleCount", v2_power_sim_cycles()) ||
-#endif
+    if (!body || !cJSON_AddStringToObject(body, "powerState", power_state_name(pwr_ctrl_get_state())) ||
         !cJSON_PrintPreallocated(body, json, sizeof(json), 0)) {
         cJSON_Delete(body);
         return PC_DISPATCH_ERROR;
@@ -113,7 +92,6 @@ pc_dispatch_result_t pc_device_handle_query_power_status(const pc_protocol_frame
 }
 
 /* 先组好受理应答才启动业务。后续0006 completed/failed由next_response发送。 */
-#if !defined(ENABLE_V2_POWER_SIMULATION) || !ENABLE_V2_POWER_SIMULATION
 static pc_dispatch_result_t start_real_power(const pc_protocol_frame_t *request, uint32_t sequence,
                                              pc_power_action_t action, pc_dispatch_response_t *response)
 {
@@ -125,7 +103,6 @@ static pc_dispatch_result_t start_real_power(const pc_protocol_frame_t *request,
     pc_power_reply_track(request->command_id, action);
     return result;
 }
-#endif
 
 pc_dispatch_result_t pc_device_handle_power_on(const pc_protocol_frame_t *request, uint32_t mcu_tx_sequence,
                                                const cJSON *root, pc_dispatch_response_t *response)
@@ -133,23 +110,11 @@ pc_dispatch_result_t pc_device_handle_power_on(const pc_protocol_frame_t *reques
     pwr_ctrl_state_t previous;
 
     (void)root;
-    previous = pc_power_state();
+    previous = pwr_ctrl_get_state();
     if (previous == PWR_CTRL_STATE_ON)
         return pc_command_reply(request->command_id, mcu_tx_sequence, "completed", NULL, NULL, response);
 
-#if !defined(ENABLE_V2_POWER_SIMULATION) || !ENABLE_V2_POWER_SIMULATION
     return start_real_power(request, mcu_tx_sequence, PC_POWER_ON, response);
-#else
-    pwr_ctrl_result_t result = pc_power_on(app_now_ms());
-    if (result == PWR_CTRL_OK)
-        return pc_command_reply(request->command_id, mcu_tx_sequence, "accepted", NULL, NULL, response);
-    if (result == PWR_CTRL_ERR_NOT_CONFIGURED)
-        return pc_command_reply(request->command_id, mcu_tx_sequence, "failed", "notConfigured", NULL, response);
-    if (result == PWR_CTRL_ERR_BUSY || result == PWR_CTRL_ERR_RESOURCE_BUSY) {
-        return pc_command_reply(request->command_id, mcu_tx_sequence, "failed", "busy", NULL, response);
-    }
-    return pc_command_reply(request->command_id, mcu_tx_sequence, "failed", "executionFailed", NULL, response);
-#endif
 }
 
 /*
@@ -161,15 +126,10 @@ pc_dispatch_result_t pc_device_handle_power_off(const pc_protocol_frame_t *reque
     pwr_ctrl_state_t state;
 
     (void)root;
-    state = pc_power_state();
+    state = pwr_ctrl_get_state();
     if (state == PWR_CTRL_STATE_OFF)
         return pc_command_reply(request->command_id, mcu_tx_sequence, "completed", NULL, NULL, response);
-#if defined(ENABLE_V2_POWER_SIMULATION) && ENABLE_V2_POWER_SIMULATION
-    v2_power_sim_off();
-    return pc_command_reply(request->command_id, mcu_tx_sequence, "completed", NULL, NULL, response);
-#else
     return start_real_power(request, mcu_tx_sequence, PC_POWER_OFF, response);
-#endif
 }
 
 /* 冷重启保留训练目标和当前Boot设置；直接关电、等待、上电和本轮心跳确认逐步推进。 */
@@ -178,20 +138,7 @@ pc_dispatch_result_t pc_device_handle_reset_rk(const pc_protocol_frame_t *reques
 {
 
     (void)root;
-#if defined(ENABLE_V2_POWER_SIMULATION) && ENABLE_V2_POWER_SIMULATION
-    pwr_ctrl_state_t state = pc_power_state();
-    if (state == PWR_CTRL_STATE_ON) {
-        v2_power_sim_restart();
-        return pc_command_reply(request->command_id, mcu_tx_sequence, "completed", NULL, NULL, response);
-    }
-    if (state == PWR_CTRL_STATE_OFF)
-        return pc_command_reply(request->command_id, mcu_tx_sequence, "failed", "invalidState", NULL, response);
-    if (state == PWR_CTRL_STATE_FAULT)
-        return pc_command_reply(request->command_id, mcu_tx_sequence, "failed", "executionFailed", NULL, response);
-    return pc_command_reply(request->command_id, mcu_tx_sequence, "failed", "busy", NULL, response);
-#else
     return start_real_power(request, mcu_tx_sequence, PC_POWER_RESTART, response);
-#endif
 }
 
 pc_dispatch_result_t pc_device_handle_set_boot_mode(const pc_protocol_frame_t *request, uint32_t mcu_tx_sequence,
@@ -204,7 +151,7 @@ pc_dispatch_result_t pc_device_handle_set_boot_mode(const pc_protocol_frame_t *r
         return pc_command_reply(request->command_id, mcu_tx_sequence, "failed", "invalidArgument", NULL, response);
     }
 
-    result = pc_boot_set(mode);
+    result = monitor_set_boot_mode(mode);
     /* 参数/状态/锁忙拒绝未写DAC；成功或不确定的写失败才使旧启动配置失效。 */
     if (result != MONITOR_BOOT_ERR_PARAM && result != MONITOR_BOOT_ERR_STATE && result != MONITOR_BOOT_ERR_BUSY)
         pc_power_service_invalidate();
@@ -230,7 +177,7 @@ pc_dispatch_result_t pc_device_handle_query_boot_mode(const pc_protocol_frame_t 
     pc_dispatch_result_t result;
 
     (void)root;
-    load_result = pc_boot_get(&mode, &target_mv);
+    load_result = monitor_get_boot_mode(&mode, &target_mv);
     if (load_result == MONITOR_BOOT_ERR_NOT_SET) {
         return pc_command_reply(request->command_id, mcu_tx_sequence, "failed", "notConfigured", NULL, response);
     }
@@ -272,7 +219,7 @@ pc_dispatch_result_t pc_device_handle_set_ddr_config(const pc_protocol_frame_t *
     }
 
     ddr_memory_type_t type = strcmp(memory_type, "LPDDR4") == 0 ? DDR_MEMORY_LPDDR4 : DDR_MEMORY_LPDDR4X;
-    result = pc_ddr_set(type, steps);
+    result = monitor_apply_ddr_config(type, steps);
     /* 明确未执行的拒绝保留标记；成功、故障及未知返回可能已改变供电条件。 */
     if (result != PWR_CTRL_ERR_PARAM && result != PWR_CTRL_ERR_NOT_CONFIGURED && result != PWR_CTRL_ERR_BUSY &&
         result != PWR_CTRL_ERR_RESOURCE_BUSY)
@@ -301,7 +248,7 @@ pc_dispatch_result_t pc_device_handle_query_power_monitor(const pc_protocol_fram
     pc_dispatch_result_t result;
 
     (void)root;
-    if (!pc_sample_get(&snapshot)) {
+    if (!monitor_get_latest(&snapshot)) {
         return pc_command_reply(request->command_id, mcu_tx_sequence, "failed", "executionFailed", NULL, response);
     }
 
@@ -333,12 +280,7 @@ pc_dispatch_result_t pc_device_handle_query_power_monitor(const pc_protocol_fram
         }
     }
 
-#if defined(ENABLE_V2_POWER_SIMULATION) && ENABLE_V2_POWER_SIMULATION
-    if (!v2_power_sim_add_statistics(body)) {
-        cJSON_Delete(body);
-        return PC_DISPATCH_ERROR;
-    }
-#elif defined(B1_RK_UART)
+#if defined(B1_RK_UART)
     idd_stats_t stats;
     if (!monitor_idd_get(&stats) || !pc_test_add_statistics(body, &stats)) {
         cJSON_Delete(body);

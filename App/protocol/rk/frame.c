@@ -202,9 +202,15 @@ int tlv_pack_idd_action(uint16_t cmd, uint8_t action, uint64_t seq,
     return pack_command_scalar(TLV_TYPE_CMD, cmd, TLV_TYPE_PARAM_ACTION, action, 1U, seq, out, out_max);
 }
 
+int rk_timing_index_from_command(uint16_t cmd)
+{
+    uint16_t index = (uint16_t)(cmd - RK_CMD_SET_TIMING_BASE);
+    return index < RK_TIMING_INDEX_COUNT && rk_timing_index_name((uint8_t)index) ? (int)index : -1;
+}
+
 int rk_is_timing_command(uint16_t cmd)
 {
-    return cmd >= RK_CMD_SET_TIMING_BASE && cmd <= 0x34U && cmd != 0x27U;
+    return rk_timing_index_from_command(cmd) >= 0;
 }
 
 int tlv_pack_timing(uint16_t cmd, uint32_t value, uint64_t seq, uint8_t *out, uint16_t out_max)
@@ -215,11 +221,9 @@ int tlv_pack_timing(uint16_t cmd, uint32_t value, uint64_t seq, uint8_t *out, ui
 
 const char *rk_timing_index_name(uint8_t index)
 {
-    /* RK的索引表按写延迟、读延迟排序；2保留，频率仍走独立的0x35。 */
-    static const char *const names[RK_TIMING_INDEX_COUNT] = {
-        "CASWriteLatency", "CASReadLatency", NULL, "tREFI", "tWR", "tRTP", "tRCD", "tRP",
-        "tRASmin", "tRASmax", "tWTR", "tRFCmin", "tFAW", "tCCD", "tRRD", "BL"
-    };
+#define INDEX_NAME(index, name) [index] = name,
+    static const char *const names[RK_TIMING_INDEX_COUNT] = {RK_TIMING_FIELDS(INDEX_NAME)};
+#undef INDEX_NAME
     return index < RK_TIMING_INDEX_COUNT ? names[index] : NULL;
 }
 

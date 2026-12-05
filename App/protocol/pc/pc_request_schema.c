@@ -1,5 +1,6 @@
 #include "pc_request_schema.h"
 #include "pc_test_message.h"
+#include "rk_timing_fields.h"
 #include <string.h>
 
 #define VALUE(key) {key, PC_FIELD_VALUE, NULL}
@@ -13,13 +14,18 @@ static const pc_field_schema_t s_power[] = {
     VALUE("memoryType"), VALUE("vdd1"), VALUE("vdd2"), VALUE("vddq"), {0}
 };
 
-/* 前15项顺序与RK时序设置命令一致，末项Freq单独走启动查询。 */
-static const pc_field_schema_t s_timing[] = {
-    VALUE("CASWriteLatency"), VALUE("CASReadLatency"), VALUE("tREFI"), VALUE("tWR"),
-    VALUE("tRTP"), VALUE("tRCD"), VALUE("tRP"), VALUE("tRASmin"), VALUE("tRASmax"),
-    VALUE("tWTR"), VALUE("tRFCmin"), VALUE("tFAW"), VALUE("tCCD"), VALUE("tRRD"),
-    VALUE("BL"), VALUE("Freq"), {0}
-};
+/* JSON fields are dense; RK readback indices have a reserved slot. */
+#define TIMING_VALUE(index, name) VALUE(name),
+static const pc_field_schema_t s_timing[] = {RK_TIMING_FIELDS(TIMING_VALUE) VALUE("Freq"), {0}};
+#undef TIMING_VALUE
+
+uint16_t pc_timing_command(unsigned index)
+{
+#define SET_COMMAND(wire_index, name) (RK_CMD_SET_TIMING_BASE + wire_index),
+    static const uint16_t commands[] = {RK_TIMING_FIELDS(SET_COMMAND)};
+#undef SET_COMMAND
+    return index < PC_TIMING_PARAMETER_COUNT ? commands[index] : 0U;
+}
 _Static_assert(sizeof(s_timing) / sizeof(s_timing[0]) == PC_TIMING_PARAMETER_COUNT + 2U,
                "RK timing count must match PC timing fields");
 

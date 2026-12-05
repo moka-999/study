@@ -103,9 +103,10 @@ def main() -> None:
         require(re.search(rf"#define\s+{symbol}\s+{value}", command) is not None,
                 f"missing command id: {symbol}")
 
-    require("{PC_COMMAND_QUERY_POWER_STATUS, pc_device_handle_query_power_status}" in dispatch,
+    registered = dict(re.findall(r"\{\s*(PC_COMMAND_\w+)\s*,[^{}]*?,\s*(\w+)\s*\}", dispatch))
+    require(registered.get("PC_COMMAND_QUERY_POWER_STATUS") == "pc_device_handle_query_power_status",
             "0x0503未接入只读状态处理函数")
-    require("{PC_COMMAND_POWER_STATUS_RESP, reject_response_command}" in dispatch,
+    require(registered.get("PC_COMMAND_POWER_STATUS_RESP") == "reject_response_command",
             "PC反向发送0x0504必须按方向错误拒绝")
     require(all(f'[{state}]' in devices and f'= "{wire}"' in devices
                 for state, wire in (

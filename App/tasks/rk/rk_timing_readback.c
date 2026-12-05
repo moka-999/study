@@ -30,8 +30,8 @@ static struct {
 static uint64_t s_last_queued_seq;
 static uint32_t s_manual, s_waiting, s_before_write;
 static struct {
-    uint16_t command; /* 0表示空闲；有效时序命令减0x25即0x43回读索引。 */
-    bool sent;
+    enum { SET_IDLE, SET_TO_SEND, SET_WAIT_READBACK } phase;
+    uint8_t index;
     uint32_t value;
 } s_set;
 /* 全查只保存尚未完成的索引；单查或启动扫描收到同一项的应答也可以交付。 */
@@ -48,7 +48,7 @@ static uint32_t index_bit(uint8_t index)
 int rk_timing_readback_manual_pending(void)
 {
     taskENTER_CRITICAL();
-    int pending = (s_manual | s_all_pending) != 0U || s_set.command != 0U;
+    int pending = (s_manual | s_all_pending) != 0U || s_set.phase != SET_IDLE;
     taskEXIT_CRITICAL();
     return pending;
 }
@@ -68,8 +68,8 @@ static check_summary_t finish_all_items(uint32_t indices, bool received)
 static uint32_t clear_queries(check_summary_t *summary)
 {
     uint32_t manual = s_manual | s_all_pending;
-    if (s_set.command) manual |= index_bit((uint8_t)(s_set.command - RK_CMD_SET_TIMING_BASE));
-    s_set.command = 0U;
+    if (s_set.phase != SET_IDLE) manual |= index_bit(s_set.index);
+    s_set.phase = SET_IDLE;
     s_startup.ready = false;
     *summary = finish_all_items(manual, false);
     s_manual = s_waiting = s_before_write = 0U;
@@ -128,26 +128,27 @@ const char *rk_task_check_timing(const char *name)
 int rk_task_set_pending(void)
 {
     taskENTER_CRITICAL();
-    int pending = s_set.command != 0U;
+    int pending = s_set.phase != SET_IDLE;
     taskEXIT_CRITICAL();
     return pending;
 }
 
 const char *rk_task_set_timing(uint16_t command, uint32_t value)
 {
-    if (!rk_is_timing_command(command)) return "invalidTiming";
+    int index = rk_timing_index_from_command(command);
+    if (index < 0) return "invalidTiming";
     const char *error = NULL;
     taskENTER_CRITICAL();
     if (pwr_ctrl_get_state() != PWR_CTRL_STATE_ON) error = "powerOff";
-    else if (rk_task_stopping() || s_set.command) error = "busy";
+    else if (rk_task_stopping() || s_set.phase != SET_IDLE) error = "busy";
     else if (!handoff_mcu_tlv_allowed()) error = "uartHandoff";
     else if (!s_startup.ready) error = "notReady";
     /* 已经发出的同项查询对应写入前的值，等待它结束才接收设置。 */
-    else if (s_waiting & index_bit((uint8_t)(command - RK_CMD_SET_TIMING_BASE))) error = "busy";
+    else if (s_waiting & index_bit((uint8_t)index)) error = "busy";
     else {
-        s_set.command = command;
+        s_set.index = (uint8_t)index;
         s_set.value = value;
-        s_set.sent = false;
+        s_set.phase = SET_TO_SEND;
     }
     taskEXIT_CRITICAL();
     return error;
@@ -156,22 +157,22 @@ const char *rk_task_set_timing(uint16_t command, uint32_t value)
 int rk_timing_manual_write_poll(void)
 {
     taskENTER_CRITICAL();
-    uint16_t command = s_set.sent ? 0U : s_set.command;
+    uint8_t index = s_set.phase == SET_TO_SEND ? s_set.index : RK_TIMING_INDEX_COUNT;
     uint32_t value = s_set.value;
     taskEXIT_CRITICAL();
-    if (!command) return 0;
-    uint8_t index = (uint8_t)(command - RK_CMD_SET_TIMING_BASE);
+    if (index == RK_TIMING_INDEX_COUNT) return 0;
+    uint16_t command = RK_CMD_SET_TIMING_BASE + index;
     uint64_t seq = rk_link_next_sequence();
     uint8_t wire[TLV_TIMING_FRAME_SIZE];
     int length = tlv_pack_timing(command, value, seq, wire, sizeof(wire));
     int queued = length == (int)sizeof(wire) && uart_send(UART_PORT_RK_PROTOCOL, wire, sizeof(wire)) == 0;
     rk_trace_sent(command, wire, length, queued);
     taskENTER_CRITICAL();
-    if (s_set.command == command) {
+    if (s_set.phase == SET_TO_SEND && s_set.index == index) {
         if (queued) {
-            s_set.sent = true;
+            s_set.phase = SET_WAIT_READBACK;
             s_manual |= index_bit(index);
-        } else s_set.command = 0U;
+        } else s_set.phase = SET_IDLE;
     }
     taskEXIT_CRITICAL();
     if (queued) rk_link_note_queued(seq);
@@ -267,7 +268,7 @@ static void finish_index(uint8_t index)
     s_manual &= ~bit;
     s_waiting &= ~bit;
     s_before_write &= ~bit;
-    if (s_set.sent && s_set.command == RK_CMD_SET_TIMING_BASE + index) s_set.command = 0U;
+    if (s_set.phase == SET_WAIT_READBACK && s_set.index == index) s_set.phase = SET_IDLE;
     if (s_startup.phase == READ_WAIT_REPLY && s_startup.index == index) {
         do {
             ++s_startup.index;
@@ -316,7 +317,7 @@ int rk_timing_readback_poll(rk_readback_source_t source)
     uint8_t index = RK_TIMING_INDEX_COUNT;
     uint32_t timed_out = 0U;
     taskENTER_CRITICAL();
-    if (s_set.command && !s_set.sent) {
+    if (s_set.phase == SET_TO_SEND) {
         taskEXIT_CRITICAL();
         return 0;
     }

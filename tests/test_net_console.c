@@ -3,13 +3,16 @@
 #include "log_console.h"
 #include "handoff_mcu.h"
 #include "uart_router.h"
-#include "pwr_ctrl_state.h"
+#include "pwr_ctrl.h"
+#include "FreeRTOS.h"
+#include "task.h"
 #include "result_led.h"
 #include "rk_ddr_capacity.h"
 #include "lwip/netif.h"
 #include "lwip/stats.h"
 #include "lwip/tcp.h"
 #include "lwip/tcpip.h"
+#include <stdio.h>
 #include <string.h>
 
 struct netif gnetif;
@@ -176,6 +179,25 @@ int network_config_save_boot_ip(const char *address)
     EXPECT(0);
     return 0;
 }
+/* The original app-b1 console uses a task for boot-IP storage. These power and
+ * session scenarios must never start a storage operation in either revision. */
+BaseType_t xTaskCreate(TaskFunction_t code, const char *name, configSTACK_DEPTH_TYPE depth, void *arg,
+                       UBaseType_t priority, TaskHandle_t *handle)
+{
+    (void)code;
+    (void)name;
+    (void)depth;
+    (void)arg;
+    (void)priority;
+    (void)handle;
+    EXPECT(0);
+    return pdFAIL;
+}
+void vTaskDelete(TaskHandle_t handle)
+{
+    (void)handle;
+    EXPECT(0);
+}
 int config_save_submit(void (*save)(void))
 {
     (void)save;
@@ -245,6 +267,64 @@ static void test_sources(void)
     clear_outputs();
 }
 
+static void test_power_commands(void)
+{
+    static const struct {
+        char *input;
+        log_console_power_request_t action;
+        const char *queued;
+        const char *completed;
+    } cases[] = {
+        {"start rk\r", LOG_CONSOLE_POWER_START_RK, "start rk",
+         "power ON; LPDDR4X 1800/1100/600mV; fspiM1; check RK boot log"},
+        {"start rk LPDDR4X\r", LOG_CONSOLE_POWER_START_RK, "start rk",
+         "power ON; LPDDR4X 1800/1100/600mV; fspiM1; check RK boot log"},
+        {"start rk LPDDR4\r", LOG_CONSOLE_POWER_START_LPDDR4, "start rk LPDDR4",
+         "power ON; LPDDR4 1800/1100/1100mV; fspiM1; check RK boot log"},
+        {"end rk\r", LOG_CONSOLE_POWER_END_RK, "end rk", "power OFF"},
+        {"end rk force\r", LOG_CONSOLE_POWER_FORCE_OFF, "end rk force", "power OFF"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        for (unsigned fail = 0; fail < 2U; ++fail) {
+            char expected[128];
+            command(0, cases[i].input);
+            log_console_process();
+            poll();
+            snprintf(expected, sizeof(expected), "\r\n[rk power] %s queued\r\n", cases[i].queued);
+            expect_reply(0, expected);
+            clear_outputs();
+            const char *error = fail ? "busy" : NULL;
+            if (cases[i].action == LOG_CONSOLE_POWER_FORCE_OFF) {
+                EXPECT(log_console_take_force_off());
+                log_console_complete_force_off(error);
+            } else {
+                EXPECT(log_console_take_power_request() == cases[i].action);
+                log_console_complete_power_request(error);
+            }
+            log_console_process();
+            poll();
+            if (fail) snprintf(expected, sizeof(expected), "\r\n[rk power] %s failed: busy\r\n", cases[i].queued);
+            else snprintf(expected, sizeof(expected), "\r\n[rk power] %s\r\n", cases[i].completed);
+            expect_reply(0, expected);
+            expect_reply(1, "");
+            clear_outputs();
+        }
+    }
+    command(0, "start rk LPDDR5\r");
+    log_console_process();
+    poll();
+    expect_reply(0, "\r\n[rk power] use: start rk [LPDDR4|LPDDR4X]\r\n");
+    clear_outputs();
+    log_console_set_site_enabled(0U);
+    command(0, "end rk force\r");
+    log_console_process();
+    poll();
+    expect_reply(0, "\r\n[log] siteDisabled\r\n");
+    EXPECT(!log_console_take_force_off());
+    clear_outputs();
+    log_console_set_site_enabled(1U);
+}
+
 void test_main(void)
 {
     static uint8_t record[256], readback[512], fill[512];
@@ -261,6 +341,7 @@ void test_main(void)
     }
     EXPECT(!accept_peer && session[0] != session[1]);
     test_sources();
+    test_power_commands();
     for (unsigned round = 0; round < 45; ++round) {
         for (unsigned i = 0; i < 2; ++i) {
             size_t length = 231U + (i + round) % 26U;

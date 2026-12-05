@@ -31,3 +31,5 @@ jobs:
           /usr/bin/python3 tools/direct_flash.py --image build/ci/b1.bin --target b1-h743 --check-only
       - name: Run host and Cortex-M7 tests
         run: /usr/bin/python3 -B -X utf8 tests/check_offline.py --build-dir build/ci
+      - name: Compare business behavior with the original app-b1 firmware
+        run: /usr/bin/python3 -B -X utf8 tests/compare_app_b1.py

@@ -15,12 +15,6 @@
 #include "rk_task_control.h"
 #include "pwr_ctrl.h"
 #endif
-#if defined(ENABLE_V2_POWER_SIMULATION) && ENABLE_V2_POWER_SIMULATION
-#include "v2_power_sim.h"
-#endif
-#if defined(ENABLE_RK_GATEWAY_TEST) && ENABLE_RK_GATEWAY_TEST
-#include "rk_gateway_test.h"
-#endif
 
 /* 停测、结束整轮或关站已接管OFF，原PC/调试电源命令不能再消费同一事件。 */
 void pc_session_cancel_power_replies(void)
@@ -52,13 +46,8 @@ void pc_dispatch_poll(void)
 #if defined(B1_RK_UART)
     console_test_poll();
 #endif
-#if defined(ENABLE_V2_POWER_SIMULATION) && ENABLE_V2_POWER_SIMULATION
-    v2_power_sim_poll();
-#endif
     /* 断线时仍推进业务；能交付的测试结果留给 8888 的发送循环领取。 */
-#if !defined(ENABLE_RK_GATEWAY_TEST) || !ENABLE_RK_GATEWAY_TEST
     (void)pc_test_service_poll(0U, NULL);
-#endif
 }
 
 int pc_dispatch_next_response(uint32_t sequence, pc_dispatch_response_t *response)
@@ -70,15 +59,10 @@ int pc_dispatch_next_response(uint32_t sequence, pc_dispatch_response_t *respons
     if (command)
         return pc_command_reply(command, sequence, error ? "failed" : "completed", business_error_name(error), NULL,
                                 response);
-#if defined(ENABLE_RK_GATEWAY_TEST) && ENABLE_RK_GATEWAY_TEST
-    /* 旧隔离镜像仍只有一个RK结果消费者，不能与正式业务同时抢队列。 */
-    return rk_gateway_test_poll(sequence, response);
-#else
     if (pc_result_pending()) return pc_result_replay(sequence, response);
     int ready = pc_test_service_poll(sequence, response);
     if (ready == PC_DISPATCH_RESPONSE_READY) pc_result_capture(response);
     return ready;
-#endif
 }
 
 void pc_dispatch_response_sent(uint16_t command)
@@ -94,7 +78,4 @@ void pc_dispatch_disconnected(void)
     pc_power_reply_disconnect();
     pc_site_disconnected();
     pc_test_service_disconnected();
-#if defined(ENABLE_RK_GATEWAY_TEST) && ENABLE_RK_GATEWAY_TEST
-    rk_gateway_test_disconnect();
-#endif
 }

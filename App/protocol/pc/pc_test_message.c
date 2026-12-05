@@ -178,11 +178,6 @@ pc_test_json_result_t pc_power_parse(const cJSON *root, const char **memory_type
     return PC_TEST_JSON_OK;
 }
 
-uint16_t pc_timing_command(unsigned index)
-{
-    return index < PC_TIMING_PARAMETER_COUNT ? (uint16_t)(index + (index < 2U ? 0x25U : 0x26U)) : 0U;
-}
-
 /* 逐位累积避免double舍入；只限制线上整数位宽，不替PC判断时序数值是否适用。 */
 int pc_timing_integer(const char *text, int frequency, int64_t *out)
 {

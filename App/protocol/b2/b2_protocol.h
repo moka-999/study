@@ -33,6 +33,9 @@ typedef struct {
     uint8_t thermal_mode[B2_MIRROR_COUNT]; /* 0常温/1高温，只是模式，不是实测温度。 */
 } b2_request_t;
 
+/* 首部5字节需已收齐。返回一次完整 CS 事务的字节数，非法头部返回0。 */
+size_t b2_request_frame_size(const uint8_t header[5]);
+
 /** 解码完整的单次CS报文。1=可回复（含业务错误），0=坏帧/无唯一命令，静默丢弃。
  * 未知TLV边界正确即可跳过；已知字段重复/长度错误整包拒绝，最多16个TLV。
  * 输入只借用至返回，输出不包含任何输入缓冲指针，不执行网络或灯光动作。

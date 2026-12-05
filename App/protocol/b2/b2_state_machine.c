@@ -1,5 +1,4 @@
 #include "b2_state_machine.h"
-#include "crc.h"
 
 void b2_sm_begin(b2_state_machine_t *sm)
 {   //初始化状态机
@@ -18,11 +17,11 @@ static void header_byte(b2_state_machine_t *sm, uint8_t byte)
     sm->frame[sm->used++] = byte;
     //收齐5字节后检查长度和crc
     if (sm->used == 5U) {
-        size_t payload = ((size_t)sm->frame[1] << 8) | sm->frame[2];
-        uint16_t crc = (uint16_t)(sm->frame[3] | ((uint16_t)sm->frame[4] << 8));
-        if (payload < 6U || payload > B2_MAX_PAYLOAD ||
-            crc != crc16_modbus(sm->frame, 3U)) { sm->state = B2_RX_DROP; return; }
-        sm->expected = payload + 16U;
+        sm->expected = b2_request_frame_size(sm->frame);
+        if (!sm->expected) {
+            sm->state = B2_RX_DROP;
+            return;
+        }
     }
     //切换状态机到data
     if (sm->used == B2_HEADER_SIZE) sm->state = B2_RX_DATA;

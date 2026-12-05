@@ -440,7 +440,7 @@ def main() -> int:
             "(unsigned int)sm->state >= PC_SM_STATE_COUNT" in pc_state,
             "PC四态必须查表分发，并在索引前拒绝越界状态")
     require("s_command_table" in pc_dispatch and
-            "s_command_table[i].handler(request, mcu_tx_sequence" in pc_dispatch and
+            re.search(r"->handler\s*\(\s*request\s*,", pc_dispatch) and
             "pc_dispatch_handle" in tcp_task and "pc_sm_feed" in tcp_task and
             "tlv_dispatch(" not in tcp_task and "tlv_sm_feed" not in tcp_task,
             "PC状态表/命令表必须分层，正式TCP不能重新解析或分发RK TLV")

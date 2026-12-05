@@ -32,6 +32,7 @@ def main():
         "verify_pac1934.py": arm,
         "verify_pc_transport.py": arm,
         "verify_rk_transaction.py": arm,
+        "verify_rk_timing.py": arm,
         "verify_pc_start_c.py": arm,
         "verify_pc_business.py": [*arm, "--all-configs"],
         "verify_maintenance_app.py": arm,

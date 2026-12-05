@@ -19,9 +19,6 @@
 #if defined(B1_RK_UART)
 #include "rk_task_control.h"
 #endif
-#if defined(ENABLE_RK_GATEWAY_TEST) && ENABLE_RK_GATEWAY_TEST
-#include "rk_gateway_test.h"
-#endif
 
 #include <string.h>
 
@@ -36,8 +33,15 @@ typedef pc_dispatch_result_t (*pc_command_handler_t)(
     const cJSON *root,
     pc_dispatch_response_t *response);
 
+enum {
+    ALLOW_CLOSED = 1U << 0,      /* 心跳和站点开关可在关闭期间处理。 */
+    BLOCK_MAINTENANCE = 1U << 1, /* 维护窗口期间拒绝会改变业务状态的命令。 */
+    BLOCK_MANUAL_TIMING = 1U << 2,
+    CHANGE_POWER_ENV = 1U << 3, /* 电源、Boot、DDR 设置共用执行中及交接互斥。 */
+};
 typedef struct {
     uint16_t command_id;           /* 查找键：PC协议的CommandID，不是RK命令号。 */
+    uint16_t flags;
     pc_command_handler_t handler; /* 命中后调用的唯一处理函数。 */
 } pc_command_entry_t;
 
@@ -185,13 +189,7 @@ static pc_dispatch_result_t handle_start_test(
     const char *error_code = "invalidArgument";
 
     if (pc_test_start_parse(root, &start) == PC_TEST_JSON_OK) {
-#if defined(ENABLE_RK_GATEWAY_TEST) && ENABLE_RK_GATEWAY_TEST
-        if (request->command_id == PC_COMMAND_START_TEST && !start.external_ready)
-            return rk_gateway_test_start(&start, mcu_tx_sequence, response);
-        error_code = "notSupported";
-#else
         return pc_test_service_start(request->command_id, &start, mcu_tx_sequence, response);
-#endif
     }
     return build_command_failure_with_index(request, mcu_tx_sequence,
                                             error_code, valid_index, response);
@@ -266,121 +264,83 @@ static pc_dispatch_result_t handle_slt_start(const pc_protocol_frame_t *request,
  * 反向命令显式返回invalidDirection；未登记命令返回notSupported。
  */
 static const pc_command_entry_t s_command_table[] = {
-    {PC_COMMAND_SERVER_HEARTBEAT, reject_response_command},   /* MCU -> PC，拒收。 */
-    {PC_COMMAND_CLIENT_HEARTBEAT, handle_client_heartbeat},   /* PC -> MCU，回复{}。 */
-    {PC_COMMAND_COMMAND_RESP, reject_response_command},       /* MCU -> PC，拒收。 */
-    {PC_COMMAND_QUERY_TESTER_INFO, handle_query_tester_info}, /* PC -> MCU，读取FRU。 */
-    {PC_COMMAND_TESTER_INFO_RESP, reject_response_command},   /* MCU -> PC，拒收。 */
-    {PC_COMMAND_START_TEST, handle_start_test},               /* 轮内FUNC，最终上报0105。 */
-    {PC_COMMAND_STOP_TEST, handle_stop_test},                 /* 中止执行并关RK，保留整轮。 */
-    {PC_COMMAND_TEST_RESULT_REPORT, reject_response_command}, /* MCU→PC，拒收。 */
-    {PC_COMMAND_ROUND_BEGIN, handle_round_begin},             /* 建立当前连接的整轮。 */
-    {PC_COMMAND_ROUND_END, handle_round_end},                 /* 汇总灯、停止当前测试并下电。 */
-    {PC_COMMAND_PARA_START, handle_start_test},               /* 轮内PARA，最终上报0109。 */
-    {PC_COMMAND_PARA_RESULT, reject_response_command},        /* MCU→PC，拒收。 */
-    {PC_COMMAND_SLT_START, handle_slt_start},                 /* 电源/Boot准备，不等待RK。 */
-    {PC_COMMAND_SITE_ENABLE, handle_site_enable},    /* 站点开关与两镜像DUT灯，不受算法busy限制。 */
-    {PC_COMMAND_CHIP_INFO, reject_response_command}, /* 010D仅由MCU主动上报。 */
-    {PC_COMMAND_SHMOO_START, handle_shmoo_start},
-    {PC_COMMAND_SHMOO_RESULT, reject_response_command},
-    {PC_COMMAND_POWER_ON, pc_device_handle_power_on},   /* 非阻塞上电请求。 */
-    {PC_COMMAND_POWER_OFF, pc_device_handle_power_off}, /* 直接关电，仍须通过在途互斥。 */
-    {PC_COMMAND_QUERY_POWER_STATUS, pc_device_handle_query_power_status},   /* PC -> MCU，只读。 */
-    {PC_COMMAND_POWER_STATUS_RESP, reject_response_command},                /* MCU -> PC，拒收。 */
-    {PC_COMMAND_RESET_RK, pc_device_handle_reset_rk},                       /* 冷重启并等待普通心跳。 */
-    {PC_COMMAND_SET_BOOT_MODE, pc_device_handle_set_boot_mode},             /* OFF状态写Boot DAC。 */
-    {PC_COMMAND_QUERY_BOOT_MODE, pc_device_handle_query_boot_mode},         /* 查询已配置模式。 */
-    {PC_COMMAND_BOOT_MODE_RESP, reject_response_command},                   /* MCU -> PC，拒收。 */
-    {PC_COMMAND_SET_DDR_CONFIG, pc_device_handle_set_ddr_config},           /* 选择类型/三轨拉偏。 */
-    {PC_COMMAND_QUERY_POWER_MONITOR, pc_device_handle_query_power_monitor}, /* 读取缓存快照。 */
-    {PC_COMMAND_POWER_MONITOR_RESP, reject_response_command},               /* MCU -> PC，拒收。 */
+    {PC_COMMAND_SERVER_HEARTBEAT, 0U, reject_response_command},                          /* MCU -> PC，拒收。 */
+    {PC_COMMAND_CLIENT_HEARTBEAT, ALLOW_CLOSED, handle_client_heartbeat},                /* PC -> MCU，回复{}。 */
+    {PC_COMMAND_COMMAND_RESP, 0U, reject_response_command},                              /* MCU -> PC，拒收。 */
+    {PC_COMMAND_QUERY_TESTER_INFO, 0U, handle_query_tester_info},                        /* PC -> MCU，读取FRU。 */
+    {PC_COMMAND_TESTER_INFO_RESP, 0U, reject_response_command},                          /* MCU -> PC，拒收。 */
+    {PC_COMMAND_START_TEST, BLOCK_MAINTENANCE | BLOCK_MANUAL_TIMING, handle_start_test}, /* 轮内FUNC，最终上报0105。 */
+    {PC_COMMAND_STOP_TEST, BLOCK_MAINTENANCE, handle_stop_test},     /* 中止执行并关RK，保留整轮。 */
+    {PC_COMMAND_TEST_RESULT_REPORT, 0U, reject_response_command},    /* MCU→PC，拒收。 */
+    {PC_COMMAND_ROUND_BEGIN, BLOCK_MAINTENANCE, handle_round_begin}, /* 建立当前连接的整轮。 */
+    {PC_COMMAND_ROUND_END, BLOCK_MAINTENANCE, handle_round_end},     /* 汇总灯、停止当前测试并下电。 */
+    {PC_COMMAND_PARA_START, BLOCK_MAINTENANCE | BLOCK_MANUAL_TIMING, handle_start_test}, /* 轮内PARA，最终上报0109。 */
+    {PC_COMMAND_PARA_RESULT, 0U, reject_response_command},                               /* MCU→PC，拒收。 */
+    {PC_COMMAND_SLT_START, BLOCK_MAINTENANCE | BLOCK_MANUAL_TIMING, handle_slt_start}, /* 电源/Boot准备，不等待RK。 */
+    {PC_COMMAND_SITE_ENABLE, ALLOW_CLOSED | BLOCK_MAINTENANCE,
+     handle_site_enable}, /* 站点开关与两镜像DUT灯，不受算法busy限制。 */
+    {PC_COMMAND_CHIP_INFO, 0U, reject_response_command}, /* 010D仅由MCU主动上报。 */
+    {PC_COMMAND_SHMOO_START, BLOCK_MAINTENANCE | BLOCK_MANUAL_TIMING, handle_shmoo_start},
+    {PC_COMMAND_SHMOO_RESULT, 0U, reject_response_command},
+    {PC_COMMAND_POWER_ON, BLOCK_MAINTENANCE | CHANGE_POWER_ENV, pc_device_handle_power_on}, /* 非阻塞上电请求。 */
+    {PC_COMMAND_POWER_OFF, BLOCK_MAINTENANCE | CHANGE_POWER_ENV,
+     pc_device_handle_power_off}, /* 直接关电，仍须通过在途互斥。 */
+    {PC_COMMAND_QUERY_POWER_STATUS, 0U, pc_device_handle_query_power_status},               /* PC -> MCU，只读。 */
+    {PC_COMMAND_POWER_STATUS_RESP, 0U, reject_response_command},                            /* MCU -> PC，拒收。 */
+    {PC_COMMAND_RESET_RK, BLOCK_MAINTENANCE | CHANGE_POWER_ENV, pc_device_handle_reset_rk}, /* 冷重启并等待普通心跳。 */
+    {PC_COMMAND_SET_BOOT_MODE, BLOCK_MAINTENANCE | CHANGE_POWER_ENV,
+     pc_device_handle_set_boot_mode},                                   /* OFF状态写Boot DAC。 */
+    {PC_COMMAND_QUERY_BOOT_MODE, 0U, pc_device_handle_query_boot_mode}, /* 查询已配置模式。 */
+    {PC_COMMAND_BOOT_MODE_RESP, 0U, reject_response_command},           /* MCU -> PC，拒收。 */
+    {PC_COMMAND_SET_DDR_CONFIG, BLOCK_MAINTENANCE | CHANGE_POWER_ENV,
+     pc_device_handle_set_ddr_config},                                          /* 选择类型/三轨拉偏。 */
+    {PC_COMMAND_QUERY_POWER_MONITOR, 0U, pc_device_handle_query_power_monitor}, /* 读取缓存快照。 */
+    {PC_COMMAND_POWER_MONITOR_RESP, 0U, reject_response_command},               /* MCU -> PC，拒收。 */
 };
 
-pc_dispatch_result_t pc_dispatch_handle(
-    const pc_protocol_frame_t *request,
-    uint32_t mcu_tx_sequence,
-    pc_dispatch_response_t *response)
+static const pc_command_entry_t *find_command(uint16_t id)
 {
-    cJSON *root = NULL;
-    pc_dispatch_result_t result = PC_DISPATCH_NO_RESPONSE;
-    uint8_t command_matched = 0U;
-
-    if (!request || !response) return PC_DISPATCH_ERROR;
-    /* 即使本次不响应或报错，也不能让TCP任务误发上一次留下的PDU。 */
-    response->length = 0U;
-
-    if (!pc_site_enabled() && request->command_id != PC_COMMAND_SITE_ENABLE &&
-        request->command_id != PC_COMMAND_CLIENT_HEARTBEAT) {
-        return reject_request(request, mcu_tx_sequence, "siteDisabled", response);
+    for (size_t i = 0; i < sizeof(s_command_table) / sizeof(s_command_table[0]); ++i) {
+        if (s_command_table[i].command_id == id) return &s_command_table[i];
     }
+    return NULL;
+}
 
+/* 依原优先级判定；在站点关闭期间，未知编号同样收到 siteDisabled。 */
+static const char *admission_error(uint16_t command, uint16_t flags)
+{
+    if (!pc_site_enabled() && !(flags & ALLOW_CLOSED)) return "siteDisabled";
 #ifdef B1_MAINTENANCE
-    if (b1_maintenance_active()) {
-        switch (request->command_id) {
-        case PC_COMMAND_ROUND_BEGIN: case PC_COMMAND_ROUND_END: case PC_COMMAND_START_TEST:
-        case PC_COMMAND_STOP_TEST: case PC_COMMAND_PARA_START: case PC_COMMAND_SLT_START:
-        case PC_COMMAND_SHMOO_START: case PC_COMMAND_SITE_ENABLE: case PC_COMMAND_POWER_ON:
-        case PC_COMMAND_POWER_OFF: case PC_COMMAND_RESET_RK: case PC_COMMAND_SET_BOOT_MODE:
-        case PC_COMMAND_SET_DDR_CONFIG:
-            return reject_request(request, mcu_tx_sequence, "busy", response);
-        }
-    }
+    if (b1_maintenance_active() && (flags & BLOCK_MAINTENANCE)) return "busy";
 #endif
-
-    /* 算法在途或超时后执行状态未知时，禁止会改变运行环境的业务。
-     * 查询/心跳仍可用，不影响正在执行的算法。
-     */
-    static const uint16_t test_conflicts[] = {
-        PC_COMMAND_POWER_ON, PC_COMMAND_POWER_OFF, PC_COMMAND_RESET_RK,
-        PC_COMMAND_SET_BOOT_MODE, PC_COMMAND_SET_DDR_CONFIG,
-    };
     int setting = 0;
 #if defined(B1_RK_UART)
     setting = rk_task_set_pending();
-    if (setting && (request->command_id == PC_COMMAND_START_TEST || request->command_id == PC_COMMAND_PARA_START ||
-                    request->command_id == PC_COMMAND_SLT_START || request->command_id == PC_COMMAND_SHMOO_START)) {
-        return reject_request(request, mcu_tx_sequence, "busy", response);
-    }
+    if (setting && (flags & BLOCK_MANUAL_TIMING)) return "busy";
 #endif
-    if (setting || pc_test_service_busy() || pc_power_service_busy()) {
-        int conflict = 0;
-        for (size_t i = 0U; i < sizeof(test_conflicts) / sizeof(test_conflicts[0]); ++i)
-            if (request->command_id == test_conflicts[i]) conflict = 1;
-        if (conflict) {
-            return build_command_failure(request, mcu_tx_sequence, "busy", response);
-        }
+    if ((setting || pc_test_service_busy() || pc_power_service_busy()) && (flags & CHANGE_POWER_ENV)) return "busy";
+    if (handoff_mcu_busy() && (flags & CHANGE_POWER_ENV)) {
+        /* ARMED 可放行指定的电源操作，冷重启仍须等待 SPL 心跳，始终拒绝。 */
+        if (!handoff_mcu_power_allowed(command == PC_COMMAND_POWER_OFF) || command == PC_COMMAND_RESET_RK)
+            return "busy";
     }
+    return NULL;
+}
 
-    /* 手动交接期间保留查询；ARMED可0501/Boot/电压启动，0505仍拒绝以免等SPL心跳。 */
-    if (handoff_mcu_busy()) {
-        int conflict = request->command_id == PC_COMMAND_RESET_RK;
-        for (size_t i = 0U; i < sizeof(test_conflicts) / sizeof(test_conflicts[0]); ++i)
-            if (request->command_id == test_conflicts[i] &&
-                !handoff_mcu_power_allowed(request->command_id == PC_COMMAND_POWER_OFF)) conflict = 1;
-        if (conflict) {
-            return build_command_failure(request, mcu_tx_sequence, "busy", response);
-        }
-    }
+pc_dispatch_result_t pc_dispatch_handle(const pc_protocol_frame_t *request, uint32_t mcu_tx_sequence,
+                                        pc_dispatch_response_t *response)
+{
+    if (!request || !response) return PC_DISPATCH_ERROR;
+    response->length = 0U;
+    const pc_command_entry_t *entry = find_command(request->command_id);
+    const char *error = admission_error(request->command_id, entry ? entry->flags : 0U);
+    if (error) return reject_request(request, mcu_tx_sequence, error, response);
+    if (!entry) return build_command_failure(request, mcu_tx_sequence, "notSupported", response);
 
-    /* 小表顺序查找，命中只执行一次；未命中返回notSupported，不隐式转发RK。 */
-    for (size_t i = 0U; i < sizeof(s_command_table) / sizeof(s_command_table[0]); i++) {
-        if (s_command_table[i].command_id == request->command_id) {
-            command_matched = 1U;
-            if (pc_request_parse_by_command(request->command_id, request->json,
-                                            request->json_length, &root) != PC_JSON_OK)
-                return reject_request(request, mcu_tx_sequence, "invalidArgument", response);
-            result = s_command_table[i].handler(request, mcu_tx_sequence,
-                                                root, response);
-            break;
-        }
-    }
-
-    if (!command_matched) {
-        result = build_command_failure(request, mcu_tx_sequence,
-                                       "notSupported", response);
-    }
-
-    /* 统一收尾：处理函数无论成功、拒绝还是不响应，请求JSON都只释放一次。 */
+    cJSON *root = NULL;
+    if (pc_request_parse_by_command(request->command_id, request->json, request->json_length, &root) != PC_JSON_OK)
+        return reject_request(request, mcu_tx_sequence, "invalidArgument", response);
+    pc_dispatch_result_t result = entry->handler(request, mcu_tx_sequence, root, response);
     cJSON_Delete(root);
     return result;
 }

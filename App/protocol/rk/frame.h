@@ -7,6 +7,7 @@
 #define RK_FRAME_H
 
 #include <stdint.h>
+#include "rk_timing_fields.h"
 
 /* 帧边界字节。Value中也允许出现5A/A5，接收端必须按Length定位，不能遇值截帧。 */
 #define TLV_SYNC_HEADER       0x5AU  /* 帧首字节：开始接收Length和HCRC。 */
@@ -35,9 +36,7 @@
 #define TLV_TYPE_TIMING_CH2      0x7024U
 #define TLV_TYPE_TIMING_CH3      0x7025U
 #define RK_CMD_QUERY_FREQUENCY 0x35U
-#define RK_CMD_SET_TIMING_BASE 0x25U /* 设置命令 = 基值 + 回读索引，跳过保留索引2。 */
 #define RK_CMD_QUERY_TIMING    0x43U
-#define RK_TIMING_INDEX_COUNT 16U /* 索引0..15，2保留，不查询频率。 */
 #define RK_TIMING_CHANNEL_COUNT 4U
 
 /* 容量单位均为字节。线上Length只统计TLV区，不能与整帧长度混用。 */
@@ -136,6 +135,8 @@ int tlv_pack_idd_action(uint16_t cmd, uint8_t action, uint64_t seq,
 /* 时序设置支持0x25/0x26/0x28..0x34；5000编号与701B值各为独立TLV。
  * 成功30字节，参数/容量错误0且不写输出；只限制编码，不校验DDR安全范围。
  */
+/* Validated RK readback index of a setting command, or -1 for unknown/reserved IDs. */
+int rk_timing_index_from_command(uint16_t cmd);
 int rk_is_timing_command(uint16_t cmd);
 int tlv_pack_timing(uint16_t cmd, uint32_t value, uint64_t seq, uint8_t *out, uint16_t out_max);
 /* 返回0x43索引对应的时序名；2或越界均返回NULL。 */

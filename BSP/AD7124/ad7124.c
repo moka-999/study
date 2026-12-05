@@ -96,33 +96,33 @@ static int wait_ready(ad7124_t *d, uint32_t polls)
 }
 
 /* DATA_STATUS在数据后附带状态；即使轮询时正常，读数据时也要再次判错。 */
-static int read_conversion(ad7124_t *d, uint8_t data[4])
+static int read_conversion(ad7124_t *d, uint32_t polls, uint32_t *raw, uint8_t *channel)
 {
-    int result = wait_ready(d, AD7124_SAMPLE_POLLS);
+    uint8_t data[4];
+    int result = wait_ready(d, polls);
     if (result != IF_OK) return result;
-    result = ad7124_read_reg(d, AD7124_REG_DATA, data, 4U);
+    result = ad7124_read_reg(d, AD7124_REG_DATA, data, sizeof(data));
     if (result != IF_OK) return result;
-    return check_status(d, data[3]);
+    if (check_status(d, data[3]) != IF_OK) return IF_ERR;
+    *raw = ((uint32_t)data[0] << 16) | ((uint32_t)data[1] << 8) | data[2];
+    *channel = AD7124_STATUS_CH_ACTIVE(data[3]);
+    return IF_OK;
 }
 
 int ad7124_try_read_conversion(ad7124_t *d, uint32_t *raw, uint8_t *channel)
 {
-    uint8_t status;
-    uint8_t data[4];
+    uint32_t value;
+    uint8_t active;
     if (!d || !raw || !channel || d->num_ch == 0U ||
         d->num_ch > AD7124_CHANNEL_COUNT ||
         (d->adc_mode != AD7124_MODE_CONT && d->adc_mode != AD7124_MODE_SINGLE))
         return IF_ERR;
 
-    /* 只探测一次RDY，不在电压转换期间占住采样任务及PAC的访问机会。 */
-    if (_rd8(d, AD7124_REG_STATUS, &status) != IF_OK ||
-        check_status(d, status) != IF_OK) return IF_ERR;
-    if (status & AD7124_STATUS_RDY) return 0;
-    if (ad7124_read_reg(d, AD7124_REG_DATA, data, 4U) != IF_OK ||
-        check_status(d, data[3]) != IF_OK) return IF_ERR;
-    uint8_t active = AD7124_STATUS_CH_ACTIVE(data[3]);
-    if (active >= d->num_ch) return IF_ERR;
-    *raw = ((uint32_t)data[0] << 16) | ((uint32_t)data[1] << 8) | data[2];
+    /* 单步轮询在 RDY 置位时返回 0，下一次调度再试。 */
+    int result = read_conversion(d, 1U, &value, &active);
+    if (result == IF_TIMEOUT) return 0;
+    if (result != IF_OK || active >= d->num_ch) return IF_ERR;
+    *raw = value;
     *channel = active;
     return 1;
 }
@@ -402,6 +402,37 @@ int ad7124_init(ad7124_t *d)
     return d->init_result;
 }
 
+static int read_calibration_snapshot(ad7124_t *d, uint8_t ch, uint8_t setup)
+{
+    int result;
+    /* 在校准前采集实际配置和错误；校准忙后不额外访问配置寄存器。
+     * ERROR读取清锁存，但只留诊断证据，不据此忽略后续校准/采样错误。 */
+    ad7124_cal_snapshot_t *snapshot = &d->cal_snapshot;
+    if ((result = _rd16(d, AD7124_REG_ADC_CTRL, &snapshot->control)) != IF_OK ||
+        (result = _rd16(d, AD7124_REG_CH0 + ch, &snapshot->channel)) != IF_OK ||
+        (result = _rd16(d, AD7124_REG_CFG0 + setup, &snapshot->config)) != IF_OK ||
+        (result = _rd24(d, AD7124_REG_FILTER0 + setup, &snapshot->filter)) != IF_OK ||
+        (result = _rd24(d, AD7124_REG_ERROR_EN, &snapshot->error_enable)) != IF_OK ||
+        (result = _rd8(d, AD7124_REG_STATUS, &snapshot->status)) != IF_OK ||
+        (result = ad7124_read_error(d, &snapshot->error)) != IF_OK)
+        return result;
+    snapshot->valid = 1U;
+    return IF_OK;
+}
+
+/* 接地负端校准期间只容许两项输入欠压。切换/恢复诊断都须回读并清锁存。 */
+#define CAL_GROUNDED_UV (AD7124_ERR_AINP_UV | AD7124_ERR_AINM_UV)
+
+static int set_calibration_diagnostics(ad7124_t *d, uint32_t mask)
+{
+    uint32_t error;
+    int result = write_error_enable(d, mask);
+    if (result != IF_OK) return result;
+    result = ad7124_read_error(d, &error);
+    if (result != IF_OK) return result;
+    return (error & ~CAL_GROUNDED_UV) ? IF_ERR : IF_OK;
+}
+
 /* ═══════════════════════════════════════════════════════════════════
  * 内部校准（Rev.E第53页）：增益1只做零位，保留工厂增益；其它增益
  * 先将OFFSET置0x800000，再在低/中功耗下校满量程，最后校零位。
@@ -437,6 +468,7 @@ static int calibrate_channel(ad7124_t *d, uint8_t ch, uint32_t polls)
         return result;
 
     uint16_t base = control & (uint16_t)~AD7124_ADC_MODE(0xFU);
+    const uint16_t idle_control = base | AD7124_ADC_MODE(AD7124_MODE_IDLE);
     uint16_t cal_base = base;
     if ((config & 7U) != 0U && ((base >> 6) & 3U) >= AD7124_PWR_FULL) {
         cal_base = (base & (uint16_t)~AD7124_ADC_POWER_MODE(3U)) |
@@ -444,7 +476,7 @@ static int calibrate_channel(ad7124_t *d, uint8_t ch, uint32_t polls)
     }
     /* 写失败也可能已部分生效；在完整恢复前不允许把软件模式当作可信状态。 */
     d->adc_mode = AD7124_MODE_UNKNOWN;
-    result = _wr16(d, AD7124_REG_ADC_CTRL, base | AD7124_ADC_MODE(AD7124_MODE_IDLE));
+    result = _wr16(d, AD7124_REG_ADC_CTRL, idle_control);
     if (result != IF_OK) goto restore;
     for (uint8_t i = 0U; i < AD7124_CHANNEL_COUNT; ++i) {
         uint16_t value = channels[i] & (uint16_t)~AD7124_CH_ENABLE;
@@ -453,19 +485,10 @@ static int calibrate_channel(ad7124_t *d, uint8_t ch, uint32_t polls)
         if (result != IF_OK) goto restore;
     }
 
-    /* 在校准前采集实际配置和错误；校准忙后不额外访问配置寄存器。
-     * ERROR读取清锁存，但只留诊断证据，不据此忽略后续校准/采样错误。 */
-    ad7124_cal_snapshot_t *snapshot = &d->cal_snapshot;
-    if ((result = _rd16(d, AD7124_REG_ADC_CTRL, &snapshot->control)) != IF_OK ||
-        (result = _rd16(d, AD7124_REG_CH0 + ch, &snapshot->channel)) != IF_OK ||
-        (result = _rd16(d, AD7124_REG_CFG0 + setup, &snapshot->config)) != IF_OK ||
-        (result = _rd24(d, AD7124_REG_FILTER0 + setup, &snapshot->filter)) != IF_OK ||
-        (result = _rd24(d, AD7124_REG_ERROR_EN, &snapshot->error_enable)) != IF_OK ||
-        (result = _rd8(d, AD7124_REG_STATUS, &snapshot->status)) != IF_OK ||
-        (result = ad7124_read_error(d, &snapshot->error)) != IF_OK) goto restore;
-    snapshot->valid = 1U;
-    if (snapshot->control != (base | AD7124_ADC_MODE(AD7124_MODE_IDLE)) ||
-        snapshot->channel != (channels[ch] | AD7124_CH_ENABLE) ||
+    result = read_calibration_snapshot(d, ch, setup);
+    if (result != IF_OK) goto restore;
+    const ad7124_cal_snapshot_t *snapshot = &d->cal_snapshot;
+    if (snapshot->control != idle_control || snapshot->channel != (channels[ch] | AD7124_CH_ENABLE) ||
         snapshot->config != config || (snapshot->status & AD7124_STATUS_POR_FLAG)) {
         result = IF_ERR;
         goto restore;
@@ -476,23 +499,17 @@ static int calibrate_channel(ad7124_t *d, uint8_t ch, uint32_t polls)
         uint8_t reference = d->use_avdd_reference ? AD7124_REF_AVDD : AD7124_REF_INT;
         uint16_t expected = AD7124_CH_ENABLE | AD7124_CH_SETUP(ch) |
                             AD7124_CH_AINP(ch * 2U) | AD7124_CH_AINM(ch * 2U + 1U);
-        if (d->grounded_ainm != 1U || d->use_avdd_reference > 1U || ch >= 3U ||
-            snapshot->channel != expected || config != AD7124_CFG_REF_SEL(reference) ||
+        if (d->grounded_ainm != 1U || d->use_avdd_reference > 1U || ch >= 3U || snapshot->channel != expected ||
+            config != AD7124_CFG_REF_SEL(reference) ||
             (control & AD7124_ADC_REF_EN) != (d->use_avdd_reference ? 0U : AD7124_ADC_REF_EN) ||
-            (snapshot->error & ~(AD7124_ERR_AINP_UV | AD7124_ERR_AINM_UV))) {
+            (snapshot->error & ~CAL_GROUNDED_UV)) {
             result = IF_ERR;
             goto restore;
         }
         /* 内部校零把正端短到接地负端，期间两端UV均不适用；不屏蔽其它错误。 */
         diagnostics_changed = 1U;
-        uint32_t error;
-        if ((result = write_error_enable(d, snapshot->error_enable &
-                ~(AD7124_ERR_AINP_UV | AD7124_ERR_AINM_UV))) != IF_OK ||
-            (result = ad7124_read_error(d, &error)) != IF_OK) goto restore;
-        if (error & ~(AD7124_ERR_AINP_UV | AD7124_ERR_AINM_UV)) {
-            result = IF_ERR;
-            goto restore;
-        }
+        result = set_calibration_diagnostics(d, snapshot->error_enable & ~CAL_GROUNDED_UV);
+        if (result != IF_OK) goto restore;
     }
 
     if ((config & 7U) != 0U) {
@@ -515,17 +532,11 @@ restore:
     /* 校准忙时寄存器访问受限；失败后保持未知，不以SPI写成功冒充退出校准。 */
     if (calibration_started && result != IF_OK) goto invalid;
     /* 只在校准已正常结束或尚未启动时恢复，并确认IDLE配置确实生效。 */
-    if (_wr16(d, AD7124_REG_ADC_CTRL,
-              base | AD7124_ADC_MODE(AD7124_MODE_IDLE)) != IF_OK ||
-        _rd16(d, AD7124_REG_ADC_CTRL, &idle_readback) != IF_OK ||
-        idle_readback != (base | AD7124_ADC_MODE(AD7124_MODE_IDLE))) goto invalid;
+    if (_wr16(d, AD7124_REG_ADC_CTRL, idle_control) != IF_OK ||
+        _rd16(d, AD7124_REG_ADC_CTRL, &idle_readback) != IF_OK || idle_readback != idle_control)
+        goto invalid;
     /* 校准成功/未启动才恢复原诊断；失败且可能仍忙时留待下次复位重初始化。 */
-    if (diagnostics_changed) {
-        uint32_t error;
-        if (write_error_enable(d, d->cal_snapshot.error_enable) != IF_OK ||
-            ad7124_read_error(d, &error) != IF_OK ||
-            (error & ~(AD7124_ERR_AINP_UV | AD7124_ERR_AINM_UV))) goto invalid;
-    }
+    if (diagnostics_changed && set_calibration_diagnostics(d, d->cal_snapshot.error_enable) != IF_OK) goto invalid;
     if (result != IF_OK) {
         if (ad7124_write_reg(d, AD7124_REG_OFFSET0 + setup, saved_offset, 3U) != IF_OK)
             restore_failed = 1;
@@ -571,13 +582,13 @@ int ad7124_read_ch(ad7124_t *d, uint8_t ch, int32_t *raw)
 
     uint8_t attempts = d->adc_mode == AD7124_MODE_CONT ? AD7124_CHANNEL_COUNT : 1U;
     for (uint8_t i = 0U; i < attempts; ++i) {
-        uint8_t data[4];
-        int result = read_conversion(d, data);
+        uint32_t value;
+        uint8_t channel;
+        int result = read_conversion(d, AD7124_SAMPLE_POLLS, &value, &channel);
         if (result != IF_OK) return result;
         /* 单次模式同样必须核对通道，不能把另一通道的数据标成目标通道。 */
-        if (AD7124_STATUS_CH_ACTIVE(data[3]) == ch) {
-            *raw = (int32_t)(((uint32_t)data[0] << 16) |
-                            ((uint32_t)data[1] << 8) | data[2]);
+        if (channel == ch) {
+            *raw = (int32_t)value;
             return IF_OK;
         }
     }
@@ -603,14 +614,13 @@ int ad7124_read_all(ad7124_t *d, int32_t *raw, uint8_t max_ch, uint8_t *got)
          !(d->adc_mode == AD7124_MODE_SINGLE && d->num_ch == 1U))) return IF_ERR;
 
     for (uint8_t attempt = 0U; attempt < d->num_ch * 4U; ++attempt) {
-        uint8_t data[4];
-        result = read_conversion(d, data);
+        uint32_t value;
+        uint8_t channel;
+        result = read_conversion(d, AD7124_SAMPLE_POLLS, &value, &channel);
         if (result != IF_OK) break;
-        uint8_t channel = AD7124_STATUS_CH_ACTIVE(data[3]);
         result = IF_TIMEOUT;
         if (channel >= d->num_ch || (mask & (1U << channel))) continue;
-        values[channel] = (int32_t)(((uint32_t)data[0] << 16) |
-                                   ((uint32_t)data[1] << 8) | data[2]);
+        values[channel] = (int32_t)value;
         mask |= (uint16_t)(1U << channel);
         collected++;
         if (collected == d->num_ch) {

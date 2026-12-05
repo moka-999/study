@@ -246,25 +246,39 @@ static const char *apply_led_command(console_t *console, const char *command)
     return usage;
 }
 
-static const char *power_name(log_console_power_request_t request)
+/* The canonical command is also the name used in queued and failed replies. */
+static const struct {
+    const char *name;
+    const char *alias;
+    const char *completed;
+} s_power_commands[] = {
+    [LOG_CONSOLE_POWER_START_RK] = {"start rk", "start rk LPDDR4X",
+                                    "\r\n[rk power] power ON; LPDDR4X 1800/1100/600mV; fspiM1; check RK boot log\r\n"},
+    [LOG_CONSOLE_POWER_START_LPDDR4] =
+        {"start rk LPDDR4", NULL, "\r\n[rk power] power ON; LPDDR4 1800/1100/1100mV; fspiM1; check RK boot log\r\n"},
+    [LOG_CONSOLE_POWER_END_RK] = {"end rk", NULL, "\r\n[rk power] power OFF\r\n"},
+    [LOG_CONSOLE_POWER_FORCE_OFF] = {"end rk force", NULL, "\r\n[rk power] power OFF\r\n"},
+};
+
+static log_console_power_request_t power_command(const char *line)
 {
-    if (request == LOG_CONSOLE_POWER_START_RK) return "start rk";
-    if (request == LOG_CONSOLE_POWER_START_LPDDR4) return "start rk LPDDR4";
-    if (request == LOG_CONSOLE_POWER_FORCE_OFF) return "end rk force";
-    return "end rk";
+    for (size_t i = 1; i < sizeof(s_power_commands) / sizeof(s_power_commands[0]); ++i) {
+        if (!s_power_commands[i].name) continue;
+        if (strcmp(line, s_power_commands[i].name) == 0 ||
+            (s_power_commands[i].alias && strcmp(line, s_power_commands[i].alias) == 0))
+            return (log_console_power_request_t)i;
+    }
+    return LOG_CONSOLE_POWER_NONE;
 }
 
 /* 调用方持临界区；完整终态留在原请求槽内，直到该端收下或断开。 */
 static void complete_power_locked(power_slot_t *slot, const char *error)
 {
     if (!slot->taken || slot->reply[0]) return;
-    if (error) (void)snprintf(slot->reply, sizeof(slot->reply), "\r\n[rk power] %s failed: %.40s\r\n",
-                             power_name(slot->request), error);
-    else if (slot->request == LOG_CONSOLE_POWER_START_RK)
-        strcpy(slot->reply, "\r\n[rk power] power ON; LPDDR4X 1800/1100/600mV; fspiM1; check RK boot log\r\n");
-    else if (slot->request == LOG_CONSOLE_POWER_START_LPDDR4)
-        strcpy(slot->reply, "\r\n[rk power] power ON; LPDDR4 1800/1100/1100mV; fspiM1; check RK boot log\r\n");
-    else strcpy(slot->reply, "\r\n[rk power] power OFF\r\n");
+    if (error)
+        (void)snprintf(slot->reply, sizeof(slot->reply), "\r\n[rk power] %s failed: %.40s\r\n",
+                       s_power_commands[slot->request].name, error);
+    else (void)snprintf(slot->reply, sizeof(slot->reply), "%s", s_power_commands[slot->request].completed);
 }
 
 static void cancel_unclaimed_power(void)
@@ -297,8 +311,8 @@ static void queue_power(console_t *console, log_console_power_request_t request)
     slot->request = request;
     slot->owner = console;
     slot->session = console->session;
-    (void)snprintf(console->formatted_reply, sizeof(console->formatted_reply),
-                   "\r\n[rk power] %s queued\r\n", power_name(request));
+    (void)snprintf(console->formatted_reply, sizeof(console->formatted_reply), "\r\n[rk power] %s queued\r\n",
+                   s_power_commands[request].name);
     console->reply = console->formatted_reply;
 }
 
@@ -358,6 +372,7 @@ static void save_boot_ip(void)
 
 static void finish_command(console_t *console, const char *command)
 {
+    log_console_power_request_t power;
     taskENTER_CRITICAL();
     if (console->session != current_session(console)) {
         taskEXIT_CRITICAL();
@@ -408,16 +423,10 @@ static void finish_command(console_t *console, const char *command)
         (void)snprintf(console->formatted_reply, sizeof(console->formatted_reply),
                        "\r\n[RK TIMING] check %s %s\r\n", name, error ? error : "queued");
         console->reply = console->formatted_reply;
-    } else if (strcmp(command, "start rk") == 0 || strcmp(command, "start rk LPDDR4X") == 0) {
-        queue_power(console, LOG_CONSOLE_POWER_START_RK);
-    } else if (strcmp(command, "start rk LPDDR4") == 0) {
-        queue_power(console, LOG_CONSOLE_POWER_START_LPDDR4);
+    } else if ((power = power_command(command)) != LOG_CONSOLE_POWER_NONE) {
+        queue_power(console, power);
     } else if (strncmp(command, "start rk ", 9U) == 0) {
         console->reply = "\r\n[rk power] use: start rk [LPDDR4|LPDDR4X]\r\n";
-    } else if (strcmp(command, "end rk") == 0) {
-        queue_power(console, LOG_CONSOLE_POWER_END_RK);
-    } else if (strcmp(command, "end rk force") == 0) {
-        queue_power(console, LOG_CONSOLE_POWER_FORCE_OFF);
     } else if (strcmp(command, "net rk") == 0 || strcmp(command, "net mcu") == 0) {
         handoff_command_t request = strcmp(command, "net rk") == 0 ? HANDOFF_COMMAND_RK : HANDOFF_COMMAND_MCU;
         console->reply = handoff_mcu_console_request(request) ?

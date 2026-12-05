@@ -1,4 +1,5 @@
 """Exercise AD7124 bus binding, W25 initialization and the bounded asynchronous save worker."""
+from compare_adc_conversions import check_conversions
 from qemu_fixture import ROOT, b1_options, run_test
 import argparse
 import subprocess
@@ -9,6 +10,7 @@ def main():
     parser.add_argument("--compiler", default="arm-none-eabi-gcc")
     parser.add_argument("--qemu", default="qemu-system-arm")
     args = parser.parse_args()
+    check_conversions()
     # These headers and the ADC driver also compile on the host without STM32 or RTOS headers.
     includes = ["HAL_Drv", "BSP/PAC1934", "BSP/AD7124", "BSP/TPS62868", "BSP/MCP4725",
                 "App/tasks/common"]
